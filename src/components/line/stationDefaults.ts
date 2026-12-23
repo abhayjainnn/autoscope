@@ -28,8 +28,8 @@ const PER_TYPE: Partial<Record<StationType, Partial<Defaults>>> = {
   palletizing: { operatorsPerShift: 1, ratePerMin: 6, liftKgPerUnit: 11, repetitiveness: 5, variability: 2 },
   stretch_wrapping: { level: 'semi', ratePerMin: 1, operatorsPerShift: 0.5, changeoverMin: 5 },
   internal_transport: { operatorsPerShift: 1, ratePerMin: 2, downtimePct: 0.1, repetitiveness: 3 },
-  quality_documentation: { operatorsPerShift: 0.5, ratePerMin: 50, scrapRate: 0, repetitiveness: 4 },
-  order_documentation: { operatorsPerShift: 0.5, ratePerMin: 50, scrapRate: 0, repetitiveness: 3 },
+  quality_documentation: { operatorsPerShift: 0.5, ratePerMin: 0, scrapRate: 0, repetitiveness: 4 },
+  order_documentation: { operatorsPerShift: 0.5, ratePerMin: 0, scrapRate: 0, repetitiveness: 3 },
   manual_other: {},
 };
 

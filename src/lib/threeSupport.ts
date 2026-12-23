@@ -32,8 +32,6 @@ function remember(value: 'on' | 'off' | 'slow') {
   }
 }
 
-/** Call when 3D turned out too slow, so other pages do not try again during this visit. */
-export const rememberTooSlow = () => remember('slow');
 
 export const prefersReducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
@@ -50,6 +48,12 @@ function hasGraphics(): boolean {
 }
 
 let cached: ThreeSupport | null = null;
+
+/** Call when 3D turned out too slow, so other pages do not try again during this visit. */
+export function rememberTooSlow() {
+  remember('slow');
+  if (cached) cached = { ...cached, use3d: false };
+}
 
 export function threeSupport(): ThreeSupport {
   if (cached) return cached;

@@ -238,7 +238,8 @@ export default function Questionnaire() {
 
   const addStation = () => {
     const s: DraftStation = {
-      id: uid(), name: STATION_TYPE_LABEL[addType], type: addType, level: 'manual', operatorsPerShift: 1, ratePerMin: Math.round(d.targetRate * 1.2 * 10) / 10,
+      id: uid(), name: STATION_TYPE_LABEL[addType], type: addType, level: 'manual', operatorsPerShift: 1,
+      ratePerMin: addType === 'quality_documentation' || addType === 'order_documentation' ? 0 : Math.round(d.targetRate * 1.2 * 10) / 10,
       scrapRate: 0.01, downtimePct: 0.02, liftKgPerUnit: 0, changeoverMin: 10, repetitiveness: 4, variability: 2, included: true, problems: [], extra: '',
     };
     setD((x) => ({ ...x, stations: [...x.stations, s] }));

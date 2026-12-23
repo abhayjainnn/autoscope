@@ -1,14 +1,14 @@
 import {
-  BackSide, Box3, BoxGeometry, Color, CylinderGeometry, DirectionalLight, DynamicDrawUsage, ExtrudeGeometry, FrontSide, Group, HemisphereLight, InstancedMesh,
-  MathUtils, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, NeutralToneMapping, PCFSoftShadowMap, PerspectiveCamera, PlaneGeometry,
-  PMREMGenerator, Quaternion, Raycaster, RingGeometry, Scene, Shape, ShapeGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
-  type BufferGeometry, type Texture,
+  BackSide, Box3, BoxGeometry, Color, CylinderGeometry, DirectionalLight, ExtrudeGeometry, Group, HemisphereLight, InstancedMesh, MathUtils, Matrix4,
+  Mesh, MeshBasicMaterial, MeshDepthMaterial, NeutralToneMapping, PCFSoftShadowMap, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Quaternion,
+  RGBADepthPacking, Raycaster, RingGeometry, Scene, Shape, ShapeGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
+  type BufferGeometry, type Material, type MeshStandardMaterial, type Texture,
 } from 'three';
 import {
-  clearLane, createFlow, fillLane, progressAt, serviceSeconds, stepFlow, warmUp, type FlowState,
+  clearLane, createFlow, fillLane, progressAt, serviceSeconds, settleFades, stepFlow, warmUp, type FlowState,
 } from '../components/line/flowSim';
-import { BELT_W, BELT_Y, Builder, C, CASE, Kit, LOW_Y, canvasTexture, clamp01, damp, easeOutBack, lerp, ramp, ribbon, sweep } from './kit';
 import { oliveTree, palletStack } from './decor';
+import { BELT_W, BELT_Y, Builder, C, Kit, LOW_Y, canvasTexture, clamp01, damp, easeOutBack, lerp, ramp, sweep, tinted } from './kit';
 import { buildLayout, type LineLayout, type PlacedStation, type StationSlot } from './path';
 import { PeopleLayer } from './people';
 import { ProductLayer } from './products';
@@ -17,17 +17,21 @@ import { FOOTPRINT, buildStation, techShows, type ItemPose, type StationFrame, t
 import { PALLET_X } from './stations/endOfLine';
 
 // ---------------------------------------------------------------- pacing
-/** Cases per second on screen at the target rate. Real lines are slower; the caption says how much. */
-export const SCENE_ARRIVALS = 0.6;
+/** Cases per second on screen at the target rate. */
+const ARRIVALS = 0.6;
 const TRAVEL = 1.7;
 const CASES_PER_PALLET = 12;
 const CASE_GAP = 0.69;
 const PALLET_GAP = 1.55;
+/** Belt between two stations, and the extra belt that makes a queue visible. */
 const LANE = 0.62;
 const QUEUE_ROOM = 3.1;
 const QUEUE_SHOWN = 8;
+const SLAT_GAP = 0.3;
 const SWAP_SECONDS = 1.15;
 const SWAP_STAGGER = 0.42;
+/** Give up waiting for the graphics driver after this long and draw anyway. */
+const COMPILE_LIMIT_MS = 8000;
 
 export const VIEWS = {
   hero: { az: 42, el: 33, fov: 24 },
@@ -35,6 +39,8 @@ export const VIEWS = {
 };
 
 const WHITE = new Color('#ffffff');
+const STEEL = new Color(C.steel);
+const ZONE = new Color(C.zone);
 const TONE = { good: new Color(C.good), warn: new Color(C.warn), bad: new Color(C.bad) };
 const toneOf = (u: number) => (u >= 1 ? TONE.bad : u >= 0.85 ? TONE.warn : TONE.good);
 
@@ -54,6 +60,7 @@ interface Entry {
   frame: StationFrame;
   edge: MeshBasicMaterial;
   floor: MeshStandardMaterial;
+  lamp: { mesh: Mesh; mat: MeshBasicMaterial };
   tone: Color;
   heat: number;
   box: Box3;
@@ -74,9 +81,12 @@ const _q = new Quaternion();
 const _up = new Vector3(0, 1, 0);
 const _v = new Vector3();
 const _s = new Vector3();
-const _c = new Color();
+const _look = new Vector3();
 const _pose: ItemPose = { x: 0, y: 0, z: 0, yaw: 0, scale: 1, visible: true, form: null, full: null, film: null };
 const _work: WorkPose = { reach: 0, lean: 0, dx: 0, dz: 0, dyaw: 0, bob: 0 };
+
+/** Lets the browser paint and react between two pieces of work. */
+const breathe = () => new Promise<void>((r) => setTimeout(r, 0));
 
 const roundedRect = (w: number, d: number, r: number) => {
   const s = new Shape();
@@ -90,16 +100,16 @@ const roundedRect = (w: number, d: number, r: number) => {
 function studioLight(renderer: WebGLRenderer): Texture {
   const s = new Scene();
   const bin: { dispose(): void }[] = [];
-  const add = (w: number, h: number, d: number, x: number, y: number, z: number, color: string, power: number, inside = false) => {
+  const add = (w: number, h: number, d: number, x: number, y: number, z: number, color: string, power: number) => {
     const g = new BoxGeometry(w, h, d);
-    const m = new MeshBasicMaterial({ color: new Color(color).multiplyScalar(power), side: inside ? BackSide : FrontSide });
+    const m = new MeshBasicMaterial({ color: new Color(color).multiplyScalar(power), side: BackSide });
     const mesh = new Mesh(g, m);
     mesh.position.set(x, y, z);
     s.add(mesh);
     bin.push(g, m);
   };
-  add(24, 16, 24, 0, 6, 0, '#d6d3c8', 0.62, true);
-  add(24, 0.1, 24, 0, -1.9, 0, '#a19b88', 0.5);
+  add(24, 16, 24, 0, 6, 0, '#d6d3c8', 0.62);
+  add(23, 0.1, 23, 0, -1.8, 0, '#a19b88', 0.5);
   add(11, 0.1, 8, -1, 12.5, 1, '#fffcf4', 5.5);
   add(0.1, 6, 9, -11, 5, 2, '#fff7e8', 3.2);
   add(0.1, 4, 5, 11, 5, -3, '#eef3e0', 1.8);
@@ -113,16 +123,25 @@ function studioLight(renderer: WebGLRenderer): Texture {
 
 export class LineScene implements SceneHandle {
   readonly canvas: HTMLCanvasElement;
+  /** Resolves when the model is built and its shaders are compiled. */
+  readonly prepared: Promise<void>;
+  private opts: SceneOptions;
   private renderer: WebGLRenderer;
   private scene = new Scene();
   private camera: PerspectiveCamera;
   private sun = new DirectionalLight('#fff7ea', 2.15);
-  private env: Texture;
+  private env: Texture | null = null;
   private data: SceneData;
   private mode: SceneMode;
 
+  // While the first model is being built, changes are noted here and applied afterwards.
+  private making = true;
+  private nextData: SceneData | null = null;
+  private nextMode: SceneMode | null = null;
+  private held: boolean;
+
   // Rebuilt whenever the line changes
-  private kit!: Kit;
+  private kit: Kit | null = null;
   private content!: Group;
   private layout!: LineLayout;
   private entries: Entry[] = [];
@@ -131,16 +150,13 @@ export class LineScene implements SceneHandle {
   private stages: Stage[] = [];
   private products!: ProductLayer;
   private people!: PeopleLayer;
-  private lamps!: InstancedMesh;
-  private beltTex: Texture | null = null;
+  private slats: { mesh: InstancedMesh; from: number; len: number; shift: number } | null = null;
   private pulses: { mesh: Mesh; mat: MeshBasicMaterial; t: number }[] = [];
   private fitPoints: Vector3[] = [];
 
   // Camera
   private target = new Vector3();
   private dist = 30;
-  private az = 0;
-  private el = 0;
   private userAz = 0;
   private userEl = 0;
   private wantAz = 0;
@@ -153,6 +169,7 @@ export class LineScene implements SceneHandle {
   /** 0 = whole line, 1 = close to the chosen machine. */
   private focus = 0;
   private focusAt = new Vector3();
+  private focusGoal = new Vector3();
 
   // Loop
   private raf = 0;
@@ -163,6 +180,7 @@ export class LineScene implements SceneHandle {
   private dirty = true;
   private started = false;
   private disposed = false;
+  private settle = 0;
   private w = 0;
   private h = 0;
   private quality: number;
@@ -173,9 +191,11 @@ export class LineScene implements SceneHandle {
   private labels = new Map<string, HTMLElement>();
   private cleanups: (() => void)[] = [];
 
-  constructor(private host: HTMLElement, private opts: SceneOptions) {
+  constructor(private host: HTMLElement, opts: SceneOptions) {
+    this.opts = { ...opts };
     this.data = opts.data;
     this.mode = opts.data.after ? opts.mode : 'today';
+    this.held = !!opts.hold;
     this.quality = opts.lowPower ? 1 : 2;
     this.entrance = opts.animate ? 0 : 1;
 
@@ -183,17 +203,14 @@ export class LineScene implements SceneHandle {
     Object.assign(this.canvas.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', display: 'block', touchAction: 'pan-y', outline: 'none' });
     this.canvas.setAttribute('aria-hidden', 'true');
     this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+    this.renderer.debug.checkShaderErrors = false; // asking for errors makes the browser wait for every shader
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = NeutralToneMapping;
-    this.renderer.toneMappingExposure = 1;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = PCFSoftShadowMap;
     host.appendChild(this.canvas);
 
-    const v = VIEWS[opts.view];
-    this.camera = new PerspectiveCamera(v.fov, 1, 1, 200);
-    this.env = studioLight(this.renderer);
-    this.scene.environment = this.env;
+    this.camera = new PerspectiveCamera(VIEWS[opts.view].fov, 1, 1, 200);
     this.scene.environmentIntensity = 0.55;
     this.scene.add(new HemisphereLight('#fbfaf4', '#a9a48e', 0.5), this.sun, this.sun.target);
     this.sun.castShadow = true;
@@ -202,34 +219,103 @@ export class LineScene implements SceneHandle {
     this.sun.shadow.radius = 3.5;
 
     this.measure();
-    this.build();
     this.listen();
+    this.prepared = this.prepare();
+    this.prepared.catch((e) => {
+      console.warn('3D line could not be built', e);
+      if (!this.disposed) this.opts.onFail?.('error');
+    });
+  }
+
+  /** Builds the first model in small steps and lets the graphics driver compile in the background, so the page never freezes. */
+  private async prepare() {
+    await breathe();
+    if (this.disposed) return;
+    this.env = studioLight(this.renderer);
+    this.scene.environment = this.env;
+    await breathe();
+    if (this.disposed) return;
+    for (const _step of this.assemble()) {
+      await breathe();
+      if (this.disposed) return;
+    }
     this.applyQuality();
+    this.update(0);
+    await breathe();
+    if (this.disposed) return;
+    await this.compile();
+    if (this.disposed) return;
+
+    // Catch up with whatever changed in the meantime.
+    this.making = false;
+    if (this.nextData) this.setData(this.nextData);
+    if (this.nextMode) this.setMode(this.nextMode);
+    this.renderer.setPixelRatio(this.sharpness());
+    this.renderer.setSize(this.w, this.h, false);
+    if (this.pickLayout().rows !== this.layout.rows) this.build();
+    else this.refit();
+    // One unseen picture uploads all shapes, so the first visible one is instant.
+    this.aim(0);
+    this.camera.updateMatrixWorld();
+    this.renderer.render(this.scene, this.camera);
     this.wake();
   }
 
+  /** Starts compiling every shader and waits without blocking until the driver is done. */
+  private async compile() {
+    const r = this.renderer;
+    r.compile(this.scene, this.camera);
+    // Shadows use a shader of their own that compile() does not know about.
+    const depth = new MeshDepthMaterial({ depthPacking: RGBADepthPacking, side: BackSide });
+    const box = tinted(new BoxGeometry(1, 1, 1), '#ffffff');
+    const one = new InstancedMesh(box, depth, 1);
+    const probe = new Scene();
+    probe.add(new Mesh(box, depth), one);
+    const target = new WebGLRenderTarget(1, 1);
+    r.setRenderTarget(target);
+    r.compile(probe, this.camera, this.scene);
+    r.setRenderTarget(null);
+    this.cleanups.push(() => depth.dispose()); // keeps that shader alive for as long as the scene needs it
+    const t0 = performance.now();
+    const ready = () => (r.info.programs ?? []).every((p) => (p as unknown as { isReady?: () => boolean }).isReady?.() ?? true);
+    while (!this.disposed && !ready() && performance.now() - t0 < COMPILE_LIMIT_MS) await new Promise((next) => setTimeout(next, 30));
+    one.dispose();
+    box.dispose();
+    target.dispose();
+  }
+
   // ================================================================ public
+  /** Shows the scene that was prepared with `hold`. */
+  begin() {
+    this.held = false;
+    this.wake();
+  }
+
   setMode(mode: SceneMode) {
+    if (this.making) { this.nextMode = mode; return; }
     if (mode === this.mode || (mode === 'after' && !this.data.after)) return;
     this.mode = mode;
     const goal = mode === 'after' ? 1 : 0;
+    const n = this.data.order.length;
     const rank = new Map(this.data.order.map((id, i) => [id, i]));
     for (const e of this.entries) {
       const i = rank.get(e.now.id) ?? 0;
-      const n = this.data.order.length;
       e.goal = goal;
-      e.delay = this.opts.animate ? (goal ? i : Math.max(0, n - 1 - i)) * SWAP_STAGGER * (n > 4 ? 0.6 : 1) : 0;
-      if (!this.opts.animate) { e.mix = goal; this.retune(e); }
+      e.delay = (goal ? i : Math.max(0, n - 1 - i)) * SWAP_STAGGER * (n > 4 ? 0.6 : 1);
+      if (!this.opts.animate) { e.delay = 0; e.mix = goal; this.retune(e); }
     }
     this.wake();
   }
 
   setRunning(running: boolean) {
     this.running = running;
+    // Visitors who prefer reduced motion start with a still model; pressing play is a clear request to see it move.
+    if (running && this.opts.view === 'analysis') this.opts.animate = true;
     this.wake();
   }
 
   setData(data: SceneData) {
+    if (this.making) { this.nextData = data; return; }
     this.data = data;
     if (!data.after) this.mode = 'today';
     this.build();
@@ -238,10 +324,10 @@ export class LineScene implements SceneHandle {
 
   setSelected(id: string | null) {
     this.selected = id;
-    if (!this.opts.animate) this.focus = 0;
     this.wake();
   }
 
+  /** Starts in the final position instead of gliding in. */
   skipEntrance() {
     this.entrance = 1;
   }
@@ -249,7 +335,6 @@ export class LineScene implements SceneHandle {
   bindLabel(id: string, el: HTMLElement | null) {
     if (el) this.labels.set(id, el);
     else this.labels.delete(id);
-    this.dirty = true;
     this.wake();
   }
 
@@ -260,8 +345,8 @@ export class LineScene implements SceneHandle {
   }
 
   stats() {
-    const { render, memory } = this.renderer.info;
-    return { calls: render.calls, triangles: render.triangles, geometries: memory.geometries, textures: memory.textures, rows: this.layout.rows, quality: this.quality };
+    const { render, memory, programs } = this.renderer.info;
+    return { calls: render.calls, triangles: render.triangles, programs: programs?.length ?? 0, geometries: memory.geometries, textures: memory.textures, rows: this.layout.rows, quality: this.quality };
   }
 
   dispose() {
@@ -270,7 +355,7 @@ export class LineScene implements SceneHandle {
     cancelAnimationFrame(this.raf);
     for (const f of this.cleanups) f();
     this.clear();
-    this.env.dispose();
+    this.env?.dispose();
     this.sun.shadow.map?.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss(); // free the graphics context now, browsers only allow a few
@@ -282,10 +367,11 @@ export class LineScene implements SceneHandle {
   private clear() {
     if (!this.kit) return;
     this.scene.remove(this.content);
-    this.content.traverse((o) => { if (o instanceof InstancedMesh) o.dispose(); });
     this.kit.dispose();
+    this.kit = null;
     this.entries = [];
     this.pulses = [];
+    this.slats = null;
   }
 
   private slots(state: SceneState): StationSlot[] {
@@ -312,8 +398,7 @@ export class LineScene implements SceneHandle {
   }
 
   private plate(l: LineLayout) {
-    const px = 1.0, back = 1.7, front = 1.85;
-    return { x0: l.minX - px, x1: l.maxX + px, z0: l.minZ - back, z1: l.maxZ + front };
+    return { x0: l.minX - 1, x1: l.maxX + 1, z0: l.minZ - 1.7, z1: l.maxZ + 1.85 };
   }
 
   private cornersOf(l: LineLayout): Vector3[] {
@@ -328,38 +413,59 @@ export class LineScene implements SceneHandle {
   }
 
   private build() {
+    for (const _step of this.assemble());
+  }
+
+  /** Creates the model piece by piece; every yield is a chance to let the page breathe. */
+  private *assemble(): Generator<void> {
     this.clear();
     const kit = (this.kit = new Kit());
     const root = (this.content = new Group());
     this.scene.add(root);
     const l = (this.layout = this.pickLayout());
     this.fitPoints = this.cornersOf(l);
-
-    this.buildFloor(l);
+    this.buildFloor(l, kit);
+    yield;
     this.products = new ProductLayer(kit, this.data.sector);
+    yield;
     this.people = new PeopleLayer(kit);
     root.add(this.products.group, this.people.group);
+    yield;
 
     const later = this.data.after?.stations;
     const goal = this.mode === 'after' ? 1 : 0;
-    this.entries = this.data.today.stations.map((now, i) => {
+    const lens = kit.own(tinted(new CylinderGeometry(0.052, 0.052, 0.13, 14), '#ffffff'));
+    lens.translate(0, 0.065, 0);
+    const stations = this.data.today.stations;
+    const flowLast = stations.map((s) => s.inFlow).lastIndexOf(true);
+    const pal = stations.findIndex((s) => s.inFlow && s.type === 'palletizing');
+    for (let i = 0; i < stations.length; i++) {
+      const now = stations[i];
       const next = later?.find((s) => s.id === now.id) ?? now;
       const at = l.placed[i];
       const group = new Group();
       group.position.set(at.x, 0, at.z);
       group.scale.x = at.dir;
       root.add(group);
-      const today = buildStation(kit, { type: now.type, level: now.level, tech: null });
-      const after = techShows(next.tech, now.type) ? buildStation(kit, { type: now.type, level: now.level, tech: next.tech }) : null;
+      // A forklift only makes sense where the line ends; further up, transport is handled at a workplace.
+      const type = now.type === 'internal_transport' && i !== flowLast ? 'manual_other' : now.type;
+      const loadY = pal >= 0 && i > pal ? LOW_Y : BELT_Y;
+      const today = buildStation(kit, { type, level: now.level, tech: null, loadY });
       group.add(today.root);
-      if (after) group.add(after.root);
+      yield;
+      const after = techShows(next.tech, type) ? buildStation(kit, { type, level: now.level, tech: next.tech, loadY }) : null;
+      if (after) {
+        after.root.visible = goal === 1;
+        group.add(after.root);
+        yield;
+      }
 
       const foot = FOOTPRINT[now.type];
       const w = foot.before + foot.after - 0.12, cx = (foot.after - foot.before) / 2;
-      const edge = kit.own(new MeshBasicMaterial({ color: C.good, toneMapped: false }));
-      const floor = kit.own(new MeshStandardMaterial({ color: C.zone, roughness: 0.85 }));
-      const flat = (gw: number, gd: number, r: number, y: number, m: MeshStandardMaterial | MeshBasicMaterial) => {
-        const mesh = new Mesh(kit.own(new ShapeGeometry(roundedRect(gw, gd, r), 6)), m);
+      const edge = kit.flat(C.good);
+      const floor = kit.matt(C.zone, 0.85);
+      const flat = (gw: number, gd: number, r: number, y: number, m: Material) => {
+        const mesh = new Mesh(kit.own(tinted(new ShapeGeometry(roundedRect(gw, gd, r), 6), '#ffffff')), m);
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.set(at.x + at.dir * cx, y, at.z);
         mesh.receiveShadow = true;
@@ -367,52 +473,45 @@ export class LineScene implements SceneHandle {
       };
       flat(w + 0.09, foot.depth + 0.09, 0.3, 0.006, edge);
       flat(w - 0.03, foot.depth - 0.03, 0.25, 0.012, floor);
+      const lampMat = kit.flat('#ffffff');
+      const lamp = new Mesh(lens, lampMat);
+      lamp.visible = false;
+      root.add(lamp);
       const box = new Box3(new Vector3(at.x - w / 2 + at.dir * cx, 0, at.z - foot.depth / 2), new Vector3(at.x + w / 2 + at.dir * cx, Math.max(1.6, today.top), at.z + foot.depth / 2));
-      const s = goal ? next : now;
-      return {
+      this.entries.push({
         now, later: next, at, group, today, after, mix: goal, goal, delay: 0, retuned: goal === 1,
-        frame: { t: 0, dt: 0, progress: -1, active: s.inFlow ? 1 : 0.6, acc: 0, batch: 1 },
-        edge, floor, tone: toneOf(s.utilization).clone(), heat: 0, box, hover: 0,
-      };
-    });
+        frame: { t: 0, dt: 0, progress: -1, active: now.inFlow ? 1 : 0.6, acc: 0, batch: 1 },
+        edge, floor, lamp: { mesh: lamp, mat: lampMat }, tone: toneOf((goal ? next : now).utilization).clone(), heat: 0, box, hover: 0,
+      });
+    }
 
     this.buildFlow(l);
-    this.buildBelts(l);
-    this.buildDecor(l);
-
-    const lens = kit.own(new CylinderGeometry(0.052, 0.052, 0.13, 14));
-    lens.translate(0, 0.065, 0);
-    this.lamps = new InstancedMesh(lens, kit.own(new MeshBasicMaterial({ toneMapped: false })), Math.max(1, this.entries.length));
-    this.lamps.instanceMatrix.setUsage(DynamicDrawUsage);
-    this.lamps.frustumCulled = false;
-    this.lamps.setColorAt(0, TONE.good);
-    root.add(this.lamps);
-
+    this.buildBelts(l, kit);
+    yield;
+    this.buildDecor(l, kit);
     for (let i = 0; i < 4; i++) {
-      const mat = kit.own(new MeshBasicMaterial({ color: C.good, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
-      const mesh = new Mesh(kit.own(new RingGeometry(0.86, 1, 48)), mat);
+      const mat = kit.flat(C.good, 0);
+      mat.depthWrite = false;
+      const mesh = new Mesh(kit.own(tinted(new RingGeometry(0.86, 1, 48), '#ffffff')), mat);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = 0.03;
       mesh.visible = false;
       root.add(mesh);
       this.pulses.push({ mesh, mat, t: 1 });
     }
-
     this.placeSun(l);
     this.refit();
     this.dirty = true;
   }
 
-  private buildFloor(l: LineLayout) {
-    const kit = this.kit;
+  private buildFloor(l: LineLayout, kit: Kit) {
     const p = this.plate(l);
     const w = p.x1 - p.x0, d = p.z1 - p.z0, cx = (p.x0 + p.x1) / 2, cz = (p.z0 + p.z1) / 2;
-    const g = kit.own(new ExtrudeGeometry(roundedRect(w - 0.12, d - 0.12, 0.85), { depth: 0.2, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.06, bevelSegments: 3, curveSegments: 12 }));
+    const g = new ExtrudeGeometry(roundedRect(w - 0.12, d - 0.12, 0.85), { depth: 0.2, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.06, bevelSegments: 3, curveSegments: 12 });
     g.rotateX(-Math.PI / 2);
-    const slab = new Mesh(g, kit.own(new MeshStandardMaterial({ color: C.plate, roughness: 0.82 })));
+    const slab = new Mesh(kit.own(tinted(g, '#ffffff')), kit.matt(C.plate, 0.82));
     slab.position.set(cx, -0.25, cz);
     slab.receiveShadow = true;
-    this.content.add(slab);
 
     // Painted walkway along the front edge
     const n = Math.floor((w - 2.4) / 0.95);
@@ -421,11 +520,10 @@ export class LineScene implements SceneHandle {
       const x = (i - (n - 1) / 2) * 0.95;
       dashes.push(new Shape([new Vector2(x - 0.29, -0.045), new Vector2(x + 0.29, -0.045), new Vector2(x + 0.29, 0.045), new Vector2(x - 0.29, 0.045)]));
     }
-    const lines = new Mesh(kit.own(new ShapeGeometry(dashes)), kit.own(new MeshStandardMaterial({ color: C.sand, roughness: 0.8 })));
+    const lines = new Mesh(kit.own(tinted(new ShapeGeometry(dashes), '#ffffff')), kit.matt(C.sand, 0.8));
     lines.rotation.x = -Math.PI / 2;
     lines.position.set(cx, 0.01, p.z1 - 0.19);
     lines.receiveShadow = true;
-    this.content.add(lines);
 
     // Soft shadow under the whole model, so it appears to float on the page
     const blob = kit.own(canvasTexture(256, 256, (c) => {
@@ -440,11 +538,11 @@ export class LineScene implements SceneHandle {
     shade.rotation.x = -Math.PI / 2;
     shade.position.set(cx - w * 0.01, -0.6, cz + d * 0.03);
     shade.renderOrder = -1;
-    this.content.add(shade);
+    this.content.add(slab, lines, shade);
   }
 
   private service(state: SceneState, s: SceneStation) {
-    return serviceSeconds(s.effRate, state.targetRate, SCENE_ARRIVALS, s.inFlow);
+    return serviceSeconds(s.effRate, state.targetRate, ARRIVALS, s.inFlow);
   }
 
   private buildFlow(l: LineLayout) {
@@ -467,45 +565,37 @@ export class LineScene implements SceneHandle {
       label: lab < 0 || (pack >= 0 && lab > pack) || k > lab,
       film: wrap >= 0 && k > wrap,
     }));
-    const head: number[] = [], center: number[] = [], cap2: number[] = [], spacing: number[] = [], batch: number[] = [], loadPos: number[] = [], service: number[] = [];
+    const head: number[] = [], center: number[] = [], places: number[] = [], spacing: number[] = [], batch: number[] = [], loadPos: number[] = [], service: number[] = [];
     idx.forEach((i, k) => {
       const f = FOOTPRINT[st[i].type];
       const s = l.placed[i].s;
-      const gap = this.stages[k].form === 'pallet' ? PALLET_GAP : CASE_GAP;
-      const h = s - f.before - (this.stages[k].form === 'pallet' ? 0.5 : 0.12);
+      const pallets = this.stages[k].form === 'pallet';
+      const gap = pallets ? PALLET_GAP : CASE_GAP;
+      const h = s - f.before - (pallets ? 0.5 : 0.12);
       const prev = k > 0 ? l.placed[idx[k - 1]].s + FOOTPRINT[st[idx[k - 1]].type].after - 0.1 : 0;
       head.push(h);
       center.push(s);
       spacing.push(gap);
-      cap2.push(Math.max(1, Math.min(10, Math.floor((h - prev) / gap) + 1)));
+      places.push(Math.max(1, Math.min(10, Math.floor((h - prev) / gap) + 1)));
       batch.push(k === pal ? CASES_PER_PALLET : 1);
       loadPos.push(k === pal ? s + PALLET_X : s);
       service.push(this.service(state, byId.get(st[i].id) ?? st[i]));
     });
-    const lastType = types[types.length - 1];
     this.flow = createFlow({
-      geometry: { start: Math.min(0, head[0] ?? 0), end: l.path.length - 0.35, head, center, cap: cap2, spacing, rows: 1, speed: TRAVEL },
-      service, batch, loadPos, lastConsumes: lastType === 'internal_transport', arrivalsPerSec: SCENE_ARRIVALS,
+      geometry: { start: Math.min(0, head[0] ?? 0), end: l.path.length - 0.35, head, center, cap: places, spacing, rows: 1, speed: TRAVEL },
+      service, batch, loadPos, lastConsumes: types[types.length - 1] === 'internal_transport', arrivalsPerSec: ARRIVALS,
     });
     if (pal >= 0) this.flow.acc[pal] = 5;
-    if (idx.length) {
-      this.prefill(this.mode === 'today');
-      warmUp(this.flow, 34);
-      this.prefill(this.mode === 'today');
-      warmUp(this.flow, 1.5);
-    }
+    if (!idx.length) return;
+    // Start with a line that is already running, including the queue in front of every station that cannot keep up.
+    const jam = () => idx.forEach((i, k) => { if ((byId.get(st[i].id)?.utilization ?? 0) >= 1) fillLane(this.flow, k, QUEUE_SHOWN); });
+    jam();
+    warmUp(this.flow, 34);
+    jam();
+    warmUp(this.flow, 1.5);
   }
 
-  /** Shows the queue in front of every station that cannot keep up. */
-  private prefill(on: boolean) {
-    if (!on) return;
-    this.flowIndex.forEach((i, k) => {
-      if (this.data.today.stations[i].utilization >= 1) fillLane(this.flow, k, QUEUE_SHOWN);
-    });
-  }
-
-  private buildBelts(l: LineLayout) {
-    const kit = this.kit;
+  private buildBelts(l: LineLayout, kit: Kit) {
     const st = this.data.today.stations;
     const idx = this.flowIndex;
     if (!idx.length) return;
@@ -519,10 +609,9 @@ export class LineScene implements SceneHandle {
     const b = new Builder(kit);
     const half = BELT_W / 2;
     const solid = (g: BufferGeometry, color: string) => b.add(g, color);
-    solid(sweep(l.path, s0, s1, [[-half, BELT_Y - 0.12], [half, BELT_Y - 0.12], [half, BELT_Y - 0.012], [-half, BELT_Y - 0.012]], C.belt), C.belt);
+    solid(sweep(l.path, s0, s1, [[-half, BELT_Y - 0.12], [half, BELT_Y - 0.12], [half, BELT_Y - 0.006], [-half, BELT_Y - 0.006]], C.belt), C.belt);
     for (const s of [1, -1]) {
-      const a = s * half, o = s * (half + 0.05);
-      const lo = Math.min(a, o), hi = Math.max(a, o);
+      const [lo, hi] = [s * half, s * (half + 0.05)].sort((x, y) => x - y);
       solid(sweep(l.path, s0, s1, [[lo, BELT_Y - 0.16], [hi, BELT_Y - 0.16], [hi, BELT_Y + 0.02], [lo, BELT_Y + 0.02]], C.creamDark), C.creamDark);
     }
     const legs = (from: number, to: number, y: number, reach: number) => {
@@ -551,32 +640,28 @@ export class LineScene implements SceneHandle {
     }
     this.content.add(b.build());
 
-    const tex = kit.own(canvasTexture(64, 32, (c) => {
-      c.fillStyle = '#3b372e';
-      c.fillRect(0, 0, 64, 32);
-      c.fillStyle = '#4b4639';
-      c.fillRect(0, 0, 7, 32);
-      c.fillStyle = '#322e26';
-      c.fillRect(7, 0, 3, 32);
-    }, true));
-    this.beltTex = tex;
-    const top = new Mesh(kit.own(ribbon(l.path, s0, s1, BELT_W - 0.03, BELT_Y - 0.004, 0.3)), kit.own(new MeshStandardMaterial({ map: tex, roughness: 0.8 })));
-    top.receiveShadow = true;
-    this.content.add(top);
+    // Moving slats on the belt
+    const len = s1 - s0;
+    const slat = new Builder(kit);
+    slat.box(0.045, 0.007, BELT_W - 0.04, '#5c5647', { y: BELT_Y - 0.007 }, { r: 0.003, seg: 1 });
+    const mesh = kit.copies(slat.geometry(), kit.mats.paint, Math.max(1, Math.floor(len / SLAT_GAP)));
+    mesh.castShadow = false;
+    this.content.add(mesh);
+    this.slats = { mesh, from: s0, len, shift: 0 };
   }
 
   /** Fills free corners, never near a machine or the belt. */
-  private buildDecor(l: LineLayout) {
+  private buildDecor(l: LineLayout, kit: Kit) {
     const p = this.plate(l);
     const steps = Math.ceil(l.path.length / 0.5);
-    const route = Array.from({ length: steps + 1 }, (_, i) => l.path.at((l.path.length * i) / steps));
+    const route = this.flowIndex.length ? Array.from({ length: steps + 1 }, (_, i) => l.path.at((l.path.length * i) / steps)) : [];
     const free = (x: number, z: number, r: number) =>
       this.entries.every((e) => x + r < e.box.min.x || x - r > e.box.max.x || z + r < e.box.min.z || z - r > e.box.max.z) &&
       route.every((q) => Math.hypot(q.x - x, q.z - z) > r + 0.75);
     const spots: [number, number][] = [
       [p.x0 + 0.8, (p.z0 + p.z1) / 2], [p.x0 + 0.8, p.z1 - 1.3], [p.x1 - 0.75, p.z0 + 0.75], [p.x1 - 0.75, p.z1 - 0.8], [p.x0 + 0.75, p.z0 + 0.75], [(p.x0 + p.x1) / 2, p.z1 - 1.3],
     ];
-    const things = [() => oliveTree(this.kit), () => palletStack(this.kit, 5), () => oliveTree(this.kit)];
+    const things = [() => oliveTree(kit), () => palletStack(kit, 5), () => oliveTree(kit)];
     const taken: [number, number][] = [];
     for (const [x, z] of spots) {
       if (!things.length) break;
@@ -631,7 +716,7 @@ export class LineScene implements SceneHandle {
         const x = _v.dot(right) / (depth * tanH), y = _v.dot(up) / (depth * tanV);
         x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
       }
-      const k1 = Math.max((x1 - x0) / (nx1 - nx0), (y1 - y0) / (ny1 - ny0));
+      const k1 = Math.max((x1 - x0) / Math.max(0.2, nx1 - nx0), (y1 - y0) / Math.max(0.2, ny1 - ny0));
       target.addScaledVector(right, ((x0 + x1) / 2 - ((nx0 + nx1) / 2) * k1) * dist * tanH);
       target.addScaledVector(up, ((y0 + y1) / 2 - ((ny0 + ny1) / 2) * k1) * dist * tanV);
       dist *= lerp(1, k1, 0.85);
@@ -646,39 +731,43 @@ export class LineScene implements SceneHandle {
     this.dirty = true;
   }
 
+  /** The chosen machine, if this view moves the camera to it. */
+  private chosen() {
+    return this.selected && this.opts.animate && this.opts.view === 'analysis' ? this.entries.find((e) => e.now.id === this.selected) : undefined;
+  }
+
   private aim(dt: number) {
     const v = VIEWS[this.opts.view];
+    const live = this.opts.animate ? 1 : 0;
     this.userAz = damp(this.userAz, this.wantAz, 9, dt);
     this.userEl = damp(this.userEl, this.wantEl, 9, dt);
-    const sway = this.opts.animate ? 1 : 0;
-    this.lookX = damp(this.lookX, this.pointerX * sway, 3, dt);
-    this.lookY = damp(this.lookY, this.pointerY * sway, 3, dt);
+    this.lookX = damp(this.lookX, this.pointerX * live, 3, dt);
+    this.lookY = damp(this.lookY, this.pointerY * live, 3, dt);
     const e = 1 - Math.pow(1 - this.entrance, 3);
-    this.az = v.az + this.userAz + this.lookX * 3.2 + (1 - e) * 16;
-    this.el = v.el + this.userEl - this.lookY * 1.8 + (1 - e) * 7;
-    const { back, right } = this.basis(this.az, this.el);
+    const { back, right } = this.basis(v.az + this.userAz + this.lookX * 3.2 + (1 - e) * 16, v.el + this.userEl - this.lookY * 1.8 + (1 - e) * 7);
     let d = this.dist * (1 + (1 - e) * 0.24);
-    const chosen = this.opts.animate && this.opts.view === 'analysis' ? this.entries.find((x) => x.now.id === this.selected) : undefined;
+
+    const chosen = this.chosen();
     if (chosen) {
       const model = this.activeModel(chosen);
-      _v.set(chosen.at.x + chosen.at.dir * (model.anchor ?? 0) * 0.7, 0.95, chosen.at.z);
-      if (this.focus < 0.02) this.focusAt.copy(_v);
-      this.focusAt.lerp(_v, 1 - Math.exp(-5 * dt));
+      this.focusGoal.set(chosen.at.x + chosen.at.dir * (model.anchor ?? 0) * 0.7, 0.95, chosen.at.z);
+      if (this.focus < 0.02) this.focusAt.copy(this.focusGoal);
+      this.focusAt.lerp(this.focusGoal, 1 - Math.exp(-5 * dt));
     }
     this.focus = damp(this.focus, chosen ? 1 : 0, 4.2, dt);
-    const look = _s.copy(this.target);
+    _look.copy(this.target);
     if (this.focus > 0.001) {
       const tanV = Math.tan(MathUtils.degToRad(v.fov / 2));
       const near = Math.min(this.dist * 0.8, 3.5 / tanV);
-      look.lerp(this.focusAt, this.focus);
+      _look.lerp(this.focusAt, this.focus);
       // Leave room for the info card on wide screens.
-      if (this.w >= 700) look.addScaledVector(right, near * tanV * this.camera.aspect * 0.24 * this.focus);
+      if (this.w >= 700) _look.addScaledVector(right, near * tanV * this.camera.aspect * 0.24 * this.focus);
       d = lerp(d, near, this.focus);
     }
-    this.camera.position.copy(look).addScaledVector(back, d);
+    this.camera.position.copy(_look).addScaledVector(back, d);
     this.camera.near = Math.max(0.5, d * 0.35);
     this.camera.far = d * 2.4;
-    this.camera.lookAt(look);
+    this.camera.lookAt(_look);
     this.camera.updateProjectionMatrix();
   }
 
@@ -691,20 +780,18 @@ export class LineScene implements SceneHandle {
     if (k < 0) return;
     const state = after && this.data.after ? this.data.after : this.data.today;
     this.flow.cfg.service[k] = this.service(state, after ? e.later : e.now);
-    const jamNow = e.now.utilization >= 1, jamLater = e.later.utilization >= 1;
-    if (jamNow && !jamLater) {
+    if (e.now.utilization >= 1 && e.later.utilization < 1) {
       if (after) clearLane(this.flow, k, 1);
       else fillLane(this.flow, k, QUEUE_SHOWN);
+      if (!this.running || !this.opts.animate) settleFades(this.flow); // time stands still: show the result right away
     }
   }
 
   private update(dt: number) {
     this.clock += dt;
     if (this.entrance < 1) this.entrance = Math.min(1, this.entrance + dt / 2.4);
-    const move = this.running && this.opts.animate;
-    const simDt = move ? dt : 0;
+    const simDt = this.running && this.opts.animate ? dt : 0;
     if (simDt && this.flowIndex.length) stepFlow(this.flow, simDt);
-    if (this.beltTex && simDt) this.beltTex.offset.x -= (simDt * TRAVEL) / 0.3;
 
     this.entries.forEach((e, i) => {
       if (e.mix !== e.goal) {
@@ -724,36 +811,8 @@ export class LineScene implements SceneHandle {
       f.active = damp(f.active, k < 0 ? 0.6 : f.progress >= 0 && !this.flow.blocked[k] ? 1 : 0, 4, simDt);
       f.acc = k >= 0 ? this.flow.acc[k] : 0;
       f.batch = k >= 0 ? this.flow.cfg.batch?.[k] ?? 1 : 1;
-
-      const showToday = !e.after || e.mix < 0.4;
-      const showAfter = !!e.after && e.mix > 0.22;
-      e.today.root.visible = showToday;
-      if (showToday) {
-        const s = e.after ? 1 - ramp(e.mix, 0.02, 0.38) : 1;
-        e.today.root.scale.set(lerp(0.86, 1, s), Math.max(0.001, s), lerp(0.86, 1, s));
-        e.today.update?.(f);
-      }
-      if (e.after) {
-        e.after.root.visible = showAfter;
-        if (showAfter) {
-          const u = clamp01((e.mix - 0.22) / 0.78);
-          e.after.root.position.y = (1 - easeOutBack(u)) * 2.1;
-          e.after.root.scale.setScalar(lerp(0.72, 1, ramp(u, 0, 0.55)));
-          e.after.update?.(f);
-        }
-      }
-
-      const mix = ramp(e.mix, 0.35, 0.9);
-      const u = lerp(e.now.utilization, e.later.utilization, mix);
-      e.tone.lerp(toneOf(u), 1 - Math.exp(-6 * dt));
-      const state = e.mix > 0.5 && this.data.after ? this.data.after : this.data.today;
-      const hot = e.now.inFlow && state.bottleneckId === e.now.id && state.short ? 1 : 0;
-      e.heat = damp(e.heat, hot, 5, dt);
-      const lit = this.selected === e.now.id ? 1 : this.hovered === e.now.id ? 0.6 : 0;
-      e.hover = damp(e.hover, lit, 12, dt);
-      const beat = this.opts.animate ? 0.5 + 0.5 * Math.sin(this.clock * 3.6) : 0.7;
-      e.edge.color.copy(e.now.inFlow ? e.tone : _c.set(C.steel)).lerp(WHITE, e.heat * 0.16 * (1 - beat) + e.hover * 0.3);
-      e.floor.color.set(C.zone).lerp(TONE.bad, e.heat * (0.14 + 0.12 * beat)).lerp(_c.set('#ffffff'), e.hover * 0.4);
+      this.swap(e, f);
+      this.colour(e, dt);
     });
 
     for (const p of this.pulses) {
@@ -763,10 +822,48 @@ export class LineScene implements SceneHandle {
       p.mesh.scale.setScalar(0.5 + p.t * 2.1);
       p.mat.opacity = 0.75 * (1 - p.t);
     }
+    this.drawSlats(simDt);
     this.drawUnits();
-    this.drawPeople(simDt);
-    this.drawLamps();
+    this.drawPeople();
     this.aim(dt);
+  }
+
+  /** Lets the old machine shrink away and the new one drop in. */
+  private swap(e: Entry, f: StationFrame) {
+    const showToday = !e.after || e.mix < 0.4;
+    e.today.root.visible = showToday;
+    if (showToday) {
+      const s = e.after ? 1 - ramp(e.mix, 0.02, 0.38) : 1;
+      e.today.root.scale.set(lerp(0.86, 1, s), Math.max(0.001, s), lerp(0.86, 1, s));
+      e.today.update?.(f);
+    }
+    if (!e.after) return;
+    e.after.root.visible = e.mix > 0.22;
+    if (!e.after.root.visible) return;
+    const u = clamp01((e.mix - 0.22) / 0.78);
+    e.after.root.position.y = (1 - easeOutBack(u)) * 2.1;
+    e.after.root.scale.setScalar(lerp(0.72, 1, ramp(u, 0, 0.55)));
+    e.after.update?.(f);
+  }
+
+  private colour(e: Entry, dt: number) {
+    const u = lerp(e.now.utilization, e.later.utilization, ramp(e.mix, 0.35, 0.9));
+    e.tone.lerp(toneOf(u), dt ? 1 - Math.exp(-6 * dt) : 1);
+    const state = e.mix > 0.5 && this.data.after ? this.data.after : this.data.today;
+    const hot = e.now.inFlow && state.bottleneckId === e.now.id && state.short ? 1 : 0;
+    e.heat = dt ? damp(e.heat, hot, 5, dt) : hot;
+    e.hover = damp(e.hover, this.selected === e.now.id ? 1 : this.hovered === e.now.id ? 0.6 : 0, 12, dt);
+    const beat = this.opts.animate ? 0.5 + 0.5 * Math.sin(this.clock * 3.6) : 0.7;
+    e.edge.color.copy(e.now.inFlow ? e.tone : STEEL).lerp(WHITE, e.heat * 0.16 * (1 - beat) + e.hover * 0.3);
+    e.floor.color.copy(ZONE).lerp(TONE.bad, e.heat * (0.14 + 0.12 * beat)).lerp(WHITE, e.hover * 0.4);
+
+    const model = this.activeModel(e);
+    const lamp = e.lamp.mesh;
+    lamp.visible = !!model.lamp && e.now.inFlow;
+    if (!model.lamp) return;
+    const [x, y, z] = model.lamp;
+    lamp.position.set(e.at.x + e.at.dir * x, y + (e.after && e.mix > 0.5 ? e.after.root.position.y : 0), e.at.z + z);
+    e.lamp.mat.color.copy(e.tone).multiplyScalar(e.heat > 0.4 && this.opts.animate ? 0.65 + 0.45 * Math.sin(this.clock * 7) : 1);
   }
 
   private pulse(e: Entry) {
@@ -781,6 +878,20 @@ export class LineScene implements SceneHandle {
 
   private matrix(x: number, y: number, z: number, yaw: number, scale: number) {
     return _m.compose(_v.set(x, y, z), _q.setFromAxisAngle(_up, yaw), _s.setScalar(scale)).clone();
+  }
+
+  private drawSlats(simDt: number) {
+    const b = this.slats;
+    if (!b || (!simDt && b.mesh.count)) return;
+    b.shift = (b.shift + simDt * TRAVEL) % SLAT_GAP;
+    const max = b.mesh.instanceMatrix.count;
+    let n = 0;
+    for (let s = b.shift + 0.02; s < b.len - 0.02 && n < max; s += SLAT_GAP) {
+      const p = this.layout.path.at(b.from + s);
+      b.mesh.setMatrixAt(n++, _m.compose(_v.set(p.x, 0, p.z), _q.setFromAxisAngle(_up, Math.atan2(-p.tz, p.tx)), _s.setScalar(1)));
+    }
+    b.mesh.count = n;
+    b.mesh.instanceMatrix.needsUpdate = true;
   }
 
   private drawUnits() {
@@ -829,13 +940,12 @@ export class LineScene implements SceneHandle {
       const { x: ox, z: oz, dir } = e.at;
       const squash = e.after ? (e.mix > 0.5 ? ramp(e.mix, 0.5, 0.75) : 1 - ramp(e.mix, 0.05, 0.4)) : 1;
       const at = (x: number, y: number, z: number, yaw: number) => this.matrix(ox + dir * x, y, oz + z, yaw * dir, Math.max(0.001, squash));
-      const paperOnly = st[this.entries.indexOf(e)];
       model.extras(e.frame, {
         unit: (x, y, z, full = 0) => P.unit(at(x, y, z, 0), { full, lid: false, label: false }),
         case: (x, y, z, yaw = 0) => P.case(at(x, y, z, yaw)),
         emptyCase: (x, y, z, yaw = 0) => P.emptyCase(at(x, y, z, yaw)),
-        // The growing pallet is real stock and must not blink while the machine is swapped.
-        pallet: (x, y, z, count, film = 0, yaw = 0) => P.pallet(this.matrix(ox + dir * x, y, oz + z, yaw * dir, 1), paperOnly.type === 'palletizing' ? count : count, film),
+        // The pallet being filled is real stock and must not blink while the machine is swapped.
+        pallet: (x, y, z, count, film = 0, yaw = 0) => P.pallet(this.matrix(ox + dir * x, y, oz + z, yaw * dir, 1), count, film),
       });
     }
     P.end();
@@ -852,55 +962,44 @@ export class LineScene implements SceneHandle {
     };
   }
 
-  private drawPeople(simDt: number) {
+  private drawPeople() {
     const L = this.people;
     L.begin();
     for (const e of this.entries) {
       const mix = ramp(e.mix, 0.15, 0.95);
+      const early = mix < 0.5;
       const ops = lerp(e.now.operators, e.later.operators, mix);
       const shown = Math.min(3, Math.ceil(Math.max(e.now.operators, e.later.operators) - 1e-6));
       const a = e.today, b = e.after ?? e.today;
       const model = this.activeModel(e);
+      const spare = (n: number, x: number, k: number) => x + Math.max(0, k - (n - 1)) * 0.66 * (x < 0 ? -1 : 1);
       for (let k = 0; k < shown; k++) {
         const here = clamp01(ops - k);
         if (here <= 0.001) continue;
         const s0 = a.spots[Math.min(k, a.spots.length - 1)], s1 = b.spots[Math.min(k, b.spots.length - 1)];
-        if (!s0 && !s1) continue; // the driver sits in the vehicle
+        if (early ? !s0 : !s1) continue; // the driver sits in the vehicle
         const from = s0 ?? s1, to = s1 ?? s0;
-        const extra = (sp: typeof from, n: number) => Math.max(0, k - (n - 1)) * 0.5 * (sp.x < 0 ? -1 : 1);
+        const x0 = spare(a.spots.length, from.x, k), x1 = spare(b.spots.length, to.x, k);
+        // Nobody walks through a running belt: people changing sides leave here and turn up there.
+        const crosses = from.z * to.z < 0;
+        const t = crosses ? (early ? 0 : 1) : mix;
+        const moving = !!e.after && e.mix > 0.05 && e.mix < 0.95;
         Object.assign(_work, { reach: 0.1, lean: 0, dx: 0, dz: 0, dyaw: 0, bob: 0 });
-        const walking = e.mix > 0.05 && e.mix < 0.95 && e.after;
-        if (!walking) model.work?.(e.frame, k, _work);
-        const x = lerp(from.x + extra(from, a.spots.length), to.x + extra(to, b.spots.length), mix) + _work.dx;
-        const z = lerp(from.z, to.z, mix) + _work.dz;
-        const step = walking ? Math.abs(Math.sin(this.clock * 9 + k)) * 0.05 : 0;
-        const yaw = lerp(from.yaw, to.yaw, mix) + _work.dyaw;
-        const breathe = simDt || this.opts.animate ? Math.sin(this.clock * 1.6 + e.at.x + k * 2) * 0.006 : 0;
+        if (!moving) model.work?.(e.frame, k, _work);
+        const yaw = lerp(from.yaw, to.yaw, t) + _work.dyaw;
         L.add({
-          x: e.at.x + e.at.dir * x, z: e.at.z + z, yaw: e.at.dir === 1 ? yaw : -yaw,
-          reach: _work.reach, lean: _work.lean, bob: _work.bob + step + breathe,
-          partTime: here < 0.98, scale: 1, manual: e.mix < 0.5 ? e.now.level === 'manual' : e.now.level === 'manual' && !e.later.tech,
+          x: e.at.x + e.at.dir * (lerp(x0, x1, t) + _work.dx),
+          z: e.at.z + lerp(from.z, to.z, t) + _work.dz,
+          yaw: e.at.dir === 1 ? yaw : -yaw,
+          reach: _work.reach, lean: _work.lean,
+          bob: _work.bob + (moving && !crosses ? Math.abs(Math.sin(this.clock * 9 + k)) * 0.05 : 0) + (this.opts.animate ? Math.sin(this.clock * 1.6 + e.at.x + k * 2) * 0.006 : 0),
+          partTime: here < 0.98,
+          scale: crosses ? Math.min(1, Math.abs(mix - 0.5) * 5) : 1,
+          manual: e.now.level === 'manual' && (early || !e.later.tech),
         });
       }
     }
     L.end();
-  }
-
-  private drawLamps() {
-    let n = 0;
-    for (const e of this.entries) {
-      const model = this.activeModel(e);
-      if (!model.lamp || !e.now.inFlow) continue;
-      const [x, y, z] = model.lamp;
-      const lift = e.after && e.mix > 0.5 ? e.after.root.position.y : 0;
-      this.lamps.setMatrixAt(n, this.matrix(e.at.x + e.at.dir * x, y + lift, e.at.z + z, 0, 1));
-      const beat = e.heat > 0.4 && this.opts.animate ? 0.65 + 0.45 * Math.sin(this.clock * 7) : 1;
-      this.lamps.setColorAt(n, _c.copy(e.tone).multiplyScalar(beat));
-      n++;
-    }
-    this.lamps.count = n;
-    this.lamps.instanceMatrix.needsUpdate = true;
-    if (this.lamps.instanceColor) this.lamps.instanceColor.needsUpdate = true;
   }
 
   private draw() {
@@ -926,21 +1025,23 @@ export class LineScene implements SceneHandle {
   // ================================================================ loop and input
   private wake() {
     this.dirty = true;
-    if (!this.raf && !this.disposed && this.onScreen && !document.hidden) {
-      this.last = performance.now();
-      this.raf = requestAnimationFrame(this.tick);
-    }
+    if (this.raf || this.disposed || this.making || this.held || !this.onScreen || document.hidden) return;
+    this.last = performance.now();
+    this.raf = requestAnimationFrame(this.tick);
   }
 
   private busy() {
     if (this.running && this.opts.animate) return true;
     if (this.entrance < 1 || this.pulses.some((p) => p.t < 1)) return true;
     if (this.entries.some((e) => e.mix !== e.goal)) return true;
-    if (Math.abs(this.focus - (this.selected && this.opts.animate && this.opts.view === 'analysis' ? 1 : 0)) > 0.002) return true;
-    return Math.abs(this.userAz - this.wantAz) > 0.02 || Math.abs(this.userEl - this.wantEl) > 0.02 || Math.abs(this.lookX - this.pointerX) > 0.01;
+    const chosen = this.chosen();
+    if (Math.abs(this.focus - (chosen ? 1 : 0)) > 0.002) return true;
+    if (chosen && this.focusAt.distanceTo(this.focusGoal) > 0.01) return true;
+    const live = this.opts.animate ? 1 : 0;
+    return Math.abs(this.userAz - this.wantAz) > 0.02 || Math.abs(this.userEl - this.wantEl) > 0.02
+      || Math.abs(this.lookX - this.pointerX * live) > 0.01 || Math.abs(this.lookY - this.pointerY * live) > 0.01;
   }
 
-  private settle = 0;
   private tick = (now: number) => {
     this.raf = 0;
     if (this.disposed) return;
@@ -949,7 +1050,8 @@ export class LineScene implements SceneHandle {
     const dt = Math.min(0.05, Math.max(0, real));
     this.update(dt);
     this.draw();
-    if (this.started) this.judge(real);
+    this.judge(real);
+    if (this.disposed) return;
     if (this.busy() || this.dirty) this.settle = 0.5;
     else this.settle -= dt; // a few more frames so colours finish fading
     this.dirty = false;
@@ -960,7 +1062,7 @@ export class LineScene implements SceneHandle {
   private judge(real: number) {
     const w = this.watch;
     if (real > 0.5) return; // tab was in the background
-    if (w.skip > 0) { w.skip -= real; return; } // shaders are still being prepared
+    if (w.skip > 0) { w.skip -= real; return; }
     w.n++;
     w.sum += real;
     if (w.sum < 2) return;
@@ -981,11 +1083,14 @@ export class LineScene implements SceneHandle {
     const q = this.quality;
     this.renderer.setPixelRatio(this.sharpness());
     const size = q === 2 ? 2048 : 1024;
-    this.sun.castShadow = q > 0;
+    // Shadows are faded out rather than switched off: switching would recompile every shader.
+    this.sun.shadow.intensity = q > 0 ? 1 : 0;
+    this.renderer.shadowMap.autoUpdate = q > 0;
     if (this.sun.shadow.mapSize.x !== size) {
       this.sun.shadow.mapSize.set(size, size);
       this.sun.shadow.map?.dispose();
       this.sun.shadow.map = null;
+      this.renderer.shadowMap.needsUpdate = true;
     }
     this.renderer.setSize(Math.max(1, this.w), Math.max(1, this.h), false);
     this.dirty = true;
@@ -1007,22 +1112,20 @@ export class LineScene implements SceneHandle {
   private resize() {
     const w = this.w, h = this.h;
     this.measure();
-    if (w === this.w && h === this.h) return;
+    if (this.making || (w === this.w && h === this.h) || this.w < 8 || this.h < 8) return; // still being built, or hidden
     this.renderer.setPixelRatio(this.sharpness());
     this.renderer.setSize(this.w, this.h, false);
-    const best = this.pickLayout();
-    if (best.rows !== this.layout.rows) this.build();
+    if (this.pickLayout().rows !== this.layout.rows) this.build();
     else this.refit();
     // Redraw at once: resizing clears the canvas.
-    this.aim(0);
-    this.draw();
+    if (this.started) { this.update(0); this.draw(); }
     this.wake();
   }
 
   private listen() {
-    const on = <K extends keyof HTMLElementEventMap>(type: K, f: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => {
-      this.canvas.addEventListener(type, f as EventListener, o);
-      this.cleanups.push(() => this.canvas.removeEventListener(type, f as EventListener, o));
+    const on = <K extends keyof HTMLElementEventMap>(type: K, f: (e: HTMLElementEventMap[K]) => void) => {
+      this.canvas.addEventListener(type, f as EventListener);
+      this.cleanups.push(() => this.canvas.removeEventListener(type, f as EventListener));
     };
     const lost = (e: Event) => { e.preventDefault(); cancelAnimationFrame(this.raf); this.raf = 0; this.opts.onFail?.('lost'); };
     this.canvas.addEventListener('webglcontextlost', lost);
@@ -1041,6 +1144,7 @@ export class LineScene implements SceneHandle {
     // Drag turns the model; vertical swipes still scroll the page.
     let down: { x: number; y: number; az: number; el: number; id: number } | null = null;
     let moved = false;
+    const rest = () => { down = null; this.canvas.style.cursor = 'grab'; };
     on('pointerdown', (e) => {
       if (e.button !== 0) return;
       down = { x: e.clientX, y: e.clientY, az: this.wantAz, el: this.wantEl, id: e.pointerId };
@@ -1048,7 +1152,9 @@ export class LineScene implements SceneHandle {
     });
     on('pointermove', (e) => {
       const r = this.canvas.getBoundingClientRect();
-      if (e.pointerType === 'mouse') {
+      const mouse = e.pointerType === 'mouse';
+      if (mouse && down && !(e.buttons & 1)) rest(); // let go outside the canvas
+      if (mouse) {
         this.pointerX = ((e.clientX - r.left) / r.width) * 2 - 1;
         this.pointerY = ((e.clientY - r.top) / r.height) * 2 - 1;
       }
@@ -1061,9 +1167,9 @@ export class LineScene implements SceneHandle {
         }
         if (moved) {
           this.wantAz = MathUtils.clamp(down.az - (dx / r.width) * 95, -62, 46);
-          if (e.pointerType === 'mouse') this.wantEl = MathUtils.clamp(down.el + (dy / r.height) * 45, -13, 24);
+          if (mouse) this.wantEl = MathUtils.clamp(down.el + (dy / r.height) * 45, -13, 24);
         }
-      } else if (e.pointerType === 'mouse' && this.opts.onSelect) {
+      } else if (mouse && this.opts.onSelect) {
         const id = this.pick(e.clientX - r.left, e.clientY - r.top);
         if (id !== this.hovered) { this.hovered = id; this.canvas.style.cursor = id ? 'pointer' : 'grab'; }
       }
@@ -1071,8 +1177,7 @@ export class LineScene implements SceneHandle {
     });
     const up = (e: PointerEvent) => {
       if (!down || e.pointerId !== down.id) return;
-      down = null;
-      this.canvas.style.cursor = 'grab';
+      rest();
       if (!moved && e.type === 'pointerup' && this.opts.onSelect) {
         const r = this.canvas.getBoundingClientRect();
         this.opts.onSelect(this.pick(e.clientX - r.left, e.clientY - r.top));
@@ -1103,4 +1208,3 @@ export class LineScene implements SceneHandle {
 export function createLineScene(host: HTMLElement, opts: SceneOptions): SceneHandle {
   return new LineScene(host, opts);
 }
-export const CASE_SIZE = CASE;

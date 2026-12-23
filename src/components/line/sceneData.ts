@@ -1,5 +1,8 @@
-import type { Line, LineAnalysis, RoiResult, SubSector } from '../../types';
+import type { Line, LineAnalysis, RoiResult, Station, SubSector } from '../../types';
 import type { SceneData, SceneState } from '../../three/sceneTypes';
+
+/** Paperwork happens at a desk beside the line, whatever speed was entered for it. */
+export const onBelt = (s: Station) => s.ratePerMin > 0 && s.type !== 'quality_documentation' && s.type !== 'order_documentation';
 
 /** Turns the engine's results into what the 3D scene needs. Every visual comes from a computed value. */
 export function toSceneData(
@@ -23,7 +26,7 @@ export function toSceneData(
         operators: Math.max(0, s.operatorsPerShift || 0),
         utilization: byId.get(s.id)?.utilization ?? 0,
         effRate: byId.get(s.id)?.effectiveRatePerMin ?? 0,
-        inFlow: s.ratePerMin > 0,
+        inFlow: onBelt(s),
         tech: withTech ? tech.get(s.id) ?? null : null,
       })),
     };

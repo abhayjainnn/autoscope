@@ -164,7 +164,7 @@ export function inspector(kit: Kit, o: StationOptions): StationModel {
     root.add(b.build());
     return {
       root, top: 1.75, lamp: null,
-      spots: [{ x: 0, z: 0.92, yaw: Math.PI }, { x: 0.62, z: 0.95, yaw: Math.PI }],
+      spots: [{ x: 0, z: 0.92, yaw: Math.PI }, { x: -0.68, z: 0.95, yaw: Math.PI }],
       work: (f, k, out) => {
         const s = stroke(f.progress);
         out.reach = 0.12 + 0.62 * s;
@@ -250,7 +250,7 @@ export function weigher(kit: Kit, o: StationOptions): StationModel {
 export function erector(kit: Kit, o: StationOptions): StationModel {
   const b = new Builder(kit);
   const root = new Group();
-  const auto = o.level === 'auto' || o.tech === 'auto_case_erector';
+  const auto = o.level === 'auto' || o.tech === 'auto_case_erector' || o.tech === 'wraparound_packer';
   const semi = o.level === 'semi' || o.tech === 'semi_case_erector';
   const sheets = (x: number, z: number, n: number, tilt: number) => { for (let i = 0; i < n; i++) b.box(0.028, 0.62, 0.56, i % 2 ? C.kraft : '#d9b684', { x: x + i * 0.04, y: 0.62, z, rz: tilt }, { r: 0.004, seg: 1 }); };
   if (auto || semi) {
@@ -294,6 +294,8 @@ export function depalletizer(kit: Kit, o: StationOptions): StationModel {
   for (const s of [1, -1]) b.box(1.5, 0.05, 0.06, C.brass, { x: px, y: 0.12, z: s * 0.62 }, { r: 0.015, seg: 1 });
   let lamp: [number, number, number] | null = null;
   const head = new Group();
+  const bridge = new Group();
+  const column = new Group();
   if (gantry) {
     for (const s of [1, -1]) {
       b.box(0.15, 2.1, 0.15, C.cream, { x: -0.55, z: s * 0.86 }, { r: 0.04 });
@@ -305,12 +307,19 @@ export function depalletizer(kit: Kit, o: StationOptions): StationModel {
     lamp = lampPole(b, -0.55, 2.14, 0.6);
     panelStand(b, 0.15, 0.95, 0.1);
     const h = new Builder(kit);
-    h.box(0.2, 0.1, 1.82, C.steel, { y: 0.62 }, { r: 0.03, mat: 'metal' });
-    h.box(0.09, 0.62, 0.09, C.steelDark, { y: 0.06 }, { r: 0.02, mat: 'metal' });
-    h.box(1.16, 0.07, 0.96, C.inkSoft, {}, { r: 0.025 });
-    h.box(0.6, 0.05, 0.5, C.olive, { y: 0.06 }, { r: 0.02 });
+    h.box(0.6, 0.07, 0.48, C.inkSoft, {}, { r: 0.025 });
+    h.box(0.34, 0.05, 0.28, C.olive, { y: 0.06 }, { r: 0.02 });
     head.add(h.build());
-    root.add(head);
+    const br = new Builder(kit);
+    br.box(0.22, 0.12, 1.82, C.steel, {}, { r: 0.03, mat: 'metal' });
+    br.box(0.3, 0.17, 0.3, C.olive, { y: -0.02 }, { r: 0.04 });
+    bridge.add(br.build());
+    bridge.position.set(px, 2.1, 0);
+    // Telescopic column between bridge and gripper
+    const co = new Builder(kit);
+    co.box(0.09, 1, 0.09, C.steelDark, {}, { r: 0.02, mat: 'metal' });
+    column.add(co.build());
+    root.add(head, bridge, column);
   }
   root.add(b.build());
   const cell: [number, number][] = [[-0.31, -0.24], [-0.31, 0.24], [0.31, -0.24], [0.31, 0.24]];
@@ -318,25 +327,43 @@ export function depalletizer(kit: Kit, o: StationOptions): StationModel {
   const total = layers * cell.length;
   let taken = 0;
   let last = -1;
-  let hy = 1.7;
+  const at = { x: px, y: 1.5, z: 0 };
+  /** Underside of the block being moved. */
+  const carry = (p: number, out: { x: number; y: number; z: number }) => {
+    const c = cell[taken % cell.length];
+    const layer = layers - 1 - Math.floor(taken / cell.length);
+    const u = ramp(p, 0.2, 0.68);
+    out.x = lerp(px + c[0], 0, u);
+    out.z = lerp(c[1], 0, u);
+    out.y = lerp(0.3 + layer * 0.42, BELT_Y, u) + Math.sin(u * Math.PI) * 0.36;
+  };
+  const goal = { x: 0, y: 0, z: 0 };
   return {
     root, top: gantry ? 2.4 : 1.7, lamp,
     spots: gantry ? [{ x: 0.2, z: 1.3, yaw: Math.PI }] : [{ x: -0.35, z: 1.0, yaw: Math.PI + 0.7 }, { x: -0.35, z: -1.0, yaw: -0.7 }],
     update: (f) => {
       if (f.progress >= 0 && f.progress < last) taken = (taken + 1) % total;
       last = f.progress;
-      const layerTop = 0.13 + 0.15 + 0.02 + (layers - Math.floor(taken / cell.length)) * 0.42;
-      const p = f.progress < 0 ? 0 : f.progress;
-      hy = damp(hy, layerTop + 0.06 + 0.5 * ramp(p, 0.35, 0.6), 7, f.dt);
-      head.position.set(px, hy, 0);
+      if (!gantry) return;
+      const p = f.progress;
+      carry(Math.max(0, p), goal);
+      // Lowers onto the block, lets go over the belt, swings back above the pallet.
+      const free = p < 0 ? 1 : 1 - (ramp(p, 0.08, 0.18) - ramp(p, 0.7, 0.8));
+      const back = p < 0 ? 1 : ramp(p, 0.78, 1);
+      goal.x = lerp(goal.x, px, back);
+      goal.z = lerp(goal.z, 0, back);
+      goal.y = lerp(goal.y, 1.35, back) + free * 0.16;
+      const s = p > 0.18 && p < 0.72 ? 40 : 12;
+      at.x = damp(at.x, goal.x, s, f.dt);
+      at.y = damp(at.y, goal.y + 0.4, s, f.dt);
+      at.z = damp(at.z, goal.z, s, f.dt);
+      head.position.set(at.x, at.y, at.z);
+      bridge.position.x = at.x;
+      column.position.set(at.x, at.y + 0.08, at.z);
+      column.scale.y = Math.max(0.05, 2.1 - at.y - 0.08);
     },
     item: (f, out) => {
-      const c = cell[taken % cell.length];
-      const layer = layers - 1 - Math.floor(taken / cell.length);
-      const u = ramp(f.progress, 0.12, 0.72);
-      out.x = lerp(px + c[0], 0, u);
-      out.z = lerp(c[1], 0, u);
-      out.y = lerp(0.3 + layer * 0.42, BELT_Y, u) + Math.sin(u * Math.PI) * 0.42;
+      carry(f.progress, out);
       out.full = 0;
     },
     extras: (f, draw) => {

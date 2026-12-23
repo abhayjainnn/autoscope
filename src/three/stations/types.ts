@@ -80,6 +80,8 @@ export interface StationOptions {
   level: AutomationLevel;
   /** Technology class installed here (id from the catalogue), if any. */
   tech: string | null;
+  /** Height at which units arrive: belt height for cases, lower for pallets. */
+  loadY?: number;
 }
 
 /** Room a station needs up- and downstream of its working position, its depth and its height. */
@@ -92,7 +94,7 @@ export const FOOTPRINT: Record<StationType, { before: number; after: number; dep
   checkweighing: { before: 0.95, after: 0.95, depth: 2.7, tall: 2 },
   case_erecting: { before: 1.15, after: 1.15, depth: 2.7, tall: 2 },
   case_packing: { before: 1.1, after: 1.1, depth: 2.9, tall: 2.05 },
-  palletizing: { before: 0.85, after: 2.45, depth: 3.0, tall: 2.45 },
+  palletizing: { before: 0.85, after: 2.8, depth: 3.0, tall: 2.45 },
   stretch_wrapping: { before: 1.05, after: 1.05, depth: 2.9, tall: 2.55 },
   internal_transport: { before: 0.9, after: 2.9, depth: 2.7, tall: 1.9 },
   quality_documentation: { before: 1.2, after: 1.2, depth: 2.4, tall: 1.65 },

@@ -1,6 +1,6 @@
-import { BoxGeometry, BufferGeometry, Color, DynamicDrawUsage, Group, InstancedMesh, Material, Matrix4, MeshStandardMaterial, Vector3 } from 'three';
+import { BoxGeometry, Color, Group, Matrix4, MeshStandardMaterial, Vector3, type BufferGeometry, type InstancedMesh, type Material } from 'three';
 import type { SubSector } from '../types';
-import { Builder, C, CASE, Kit, PALLET, clamp01 } from './kit';
+import { Builder, C, CASE, Kit, PALLET, clamp01, tinted } from './kit';
 
 /** What one belt unit (= the contents of one case) looks like in each food sector. */
 interface Look {
@@ -69,10 +69,20 @@ function makeLook(kit: Kit, sector: SubSector): Look {
   }
 }
 
-/** Closed or bottled-up case, as it leaves the packing station. */
-export function caseBuilder(kit: Kit, kind: 'crate' | 'carton', filled: boolean): Builder {
+/** A case as it leaves the packing station, or an empty one waiting there. */
+export function caseBuilder(kit: Kit, look: Pick<Look, 'case' | 'clear' | 'full'>, filled: boolean): Builder {
+  const kind = look.case;
   const b = new Builder(kit);
   const { l, w, h } = CASE;
+  if (kind === 'carton' && !filled) {
+    // Folded open box
+    b.box(l, 0.02, w, '#b98f58', {}, { r: 0.004, seg: 1 });
+    for (const s of [1, -1]) {
+      b.box(l, h, 0.014, C.kraft, { z: s * (w / 2 - 0.007) }, { r: 0.004, seg: 1 });
+      b.box(0.014, h, w, '#d9b684', { x: s * (l / 2 - 0.007) }, { r: 0.004, seg: 1 });
+    }
+    return b;
+  }
   if (kind === 'carton') {
     b.box(l, h, w, C.kraft, {}, { r: 0.018, seg: 1 });
     b.box(l + 0.004, 0.006, 0.07, '#e6cfa3', { y: h - 0.002 }, { r: 0.002, seg: 1 });
@@ -90,7 +100,14 @@ export function caseBuilder(kit: Kit, kind: 'crate' | 'carton', filled: boolean)
     b.box(0.2, 0.055, 0.01, C.oliveDark, { y: h - 0.14, z: s * (w / 2 + 0.002) }, { r: 0.004, seg: 1 });
     b.box(0.01, 0.055, 0.17, C.oliveDark, { x: s * (l / 2 + 0.002), y: h - 0.14 }, { r: 0.004, seg: 1 });
   }
-  if (filled) {
+  if (filled && !look.clear) {
+    // Packs lying in the crate
+    b.box(l - 0.07, 0.02, w - 0.07, C.oliveDark, { y: h - 0.17 }, { r: 0.004, seg: 1 });
+    for (const [x, z] of grid(2, 2, 0.275, 0.2)) {
+      b.box(0.25, 0.12, 0.18, look.full, { x, y: h - 0.16, z }, { r: 0.05, seg: 2 });
+      b.box(0.11, 0.006, 0.09, C.label, { x, y: h - 0.042, z }, { r: 0.002, seg: 1 });
+    }
+  } else if (filled) {
     b.box(l - 0.05, 0.02, w - 0.05, C.oliveDark, { y: h - 0.16 }, { r: 0.004, seg: 1 });
     for (const [x, z] of grid(4, 3, 0.14, 0.138)) {
       b.cyl(0.026, 0.054, 0.1, C.glass, { x, y: h - 0.15, z }, { seg: 8 });
@@ -118,8 +135,6 @@ const MAX = { unit: 90, case: 190, pallet: 14, film: 10 };
 const _m = new Matrix4();
 const _v = new Vector3();
 const _c = new Color();
-const _empty = new Color();
-const _full = new Color();
 
 export interface UnitLook {
   /** 0 = empty, 1 = filled. */
@@ -147,42 +162,33 @@ export class ProductLayer {
   private pallets: InstancedMesh;
   private film: InstancedMesh;
   private all: InstancedMesh[] = [];
+  private emptyColor: Color;
+  private fullColor: Color;
 
   constructor(kit: Kit, sector: SubSector) {
     this.look = makeLook(kit, sector);
     const make = (g: BufferGeometry, m: Material, max: number, shadow = true) => {
-      const im = new InstancedMesh(g, m, max);
-      im.instanceMatrix.setUsage(DynamicDrawUsage);
-      im.frustumCulled = false;
-      im.castShadow = shadow;
-      im.receiveShadow = shadow;
-      im.count = 0;
-      kit.own(im);
+      const im = kit.copies(g, m, max, shadow);
       this.group.add(im);
       this.all.push(im);
       return im;
     };
     const bodyMat = kit.own(this.look.clear
-      ? new MeshStandardMaterial({ roughness: 0.08, metalness: 0.05, transparent: true, opacity: 0.84, envMapIntensity: 1.7 })
-      : new MeshStandardMaterial({ roughness: 0.5, metalness: 0 }));
+      ? new MeshStandardMaterial({ vertexColors: true, roughness: 0.08, metalness: 0.05, transparent: true, opacity: 0.84, envMapIntensity: 1.7 })
+      : new MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0 }));
     this.body = make(this.look.body, bodyMat, MAX.unit);
     this.lid = this.look.lid ? make(this.look.lid, kit.mats.paint, MAX.unit, false) : null;
     this.label = this.look.label ? make(this.look.label, kit.mats.paint, MAX.unit, false) : null;
-    this.cases = make(caseBuilder(kit, this.look.case, true).geometry(), kit.mats.paint, MAX.case);
-    this.emptyCases = make(caseBuilder(kit, this.look.case === 'carton' ? 'crate' : this.look.case, false).geometry(), kit.mats.paint, 24);
+    this.cases = make(caseBuilder(kit, this.look, true).geometry(), kit.mats.paint, MAX.case);
+    this.emptyCases = make(caseBuilder(kit, this.look, false).geometry(), kit.mats.paint, 24);
     this.pallets = make(palletGeometry(kit), kit.mats.paint, MAX.pallet);
-    const filmGeo = kit.own(new BoxGeometry(CASE.l * 2 + 0.09, 1, CASE.w * 2 + 0.09));
+    const filmGeo = kit.own(tinted(new BoxGeometry(CASE.l * 2 + 0.09, 1, CASE.w * 2 + 0.09), '#ffffff'));
     filmGeo.translate(0, 0.5, 0);
-    this.film = make(filmGeo, kit.own(new MeshStandardMaterial({ color: '#f7fbf3', roughness: 0.12, metalness: 0.1, transparent: true, opacity: 0.34, envMapIntensity: 2, depthWrite: false })), MAX.film, false);
+    this.film = make(filmGeo, kit.own(new MeshStandardMaterial({ color: '#f7fbf3', vertexColors: true, roughness: 0.12, metalness: 0.1, transparent: true, opacity: 0.34, envMapIntensity: 2, depthWrite: false })), MAX.film, false);
     this.film.renderOrder = 3;
-    _empty.set(this.look.empty);
-    _full.set(this.look.full);
-    this.emptyColor = _empty.clone();
-    this.fullColor = _full.clone();
-    this.body.setColorAt(0, this.fullColor);
+    this.emptyColor = new Color(this.look.empty);
+    this.fullColor = new Color(this.look.full);
   }
-  private emptyColor: Color;
-  private fullColor: Color;
 
   begin() {
     for (const im of this.all) im.count = 0;
@@ -223,9 +229,9 @@ export class ProductLayer {
   }
 
   end() {
+    if (this.body.instanceColor) this.body.instanceColor.needsUpdate = true;
     for (const im of this.all) {
       im.instanceMatrix.needsUpdate = true;
-      if (im.instanceColor) im.instanceColor.needsUpdate = true;
     }
   }
 }

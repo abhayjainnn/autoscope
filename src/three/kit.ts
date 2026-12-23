@@ -1,6 +1,7 @@
 import {
-  BufferAttribute, BufferGeometry, CanvasTexture, CapsuleGeometry, Color, CylinderGeometry, DoubleSide, Euler, Group, LatheGeometry, Material, Matrix4,
-  Mesh, MeshBasicMaterial, MeshStandardMaterial, Quaternion, RepeatWrapping, SphereGeometry, SRGBColorSpace, TorusGeometry, Vector2, Vector3,
+  BufferAttribute, BufferGeometry, CanvasTexture, CapsuleGeometry, Color, CylinderGeometry, Euler, Group, LatheGeometry, Material, Matrix4,
+  DynamicDrawUsage, InstancedBufferAttribute, InstancedMesh, Mesh, MeshBasicMaterial, MeshStandardMaterial, Quaternion, SphereGeometry, SRGBColorSpace,
+  TorusGeometry, Vector2, Vector3,
 } from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -54,7 +55,13 @@ export const LOW_Y = 0.24;
 
 export type MatName = 'paint' | 'metal' | 'glass' | 'glow';
 
-/** Shared materials plus a list of everything that has to be freed when the scene goes away. */
+/**
+ * Shared materials plus a list of everything that has to be freed when the scene goes away.
+ *
+ * Every distinct combination of material settings is a shader the graphics driver has to compile, which takes a slow laptop
+ * a tenth of a second or more each. So all surfaces use vertex colours, all instanced ones an instance colour, and all
+ * see-through ones the same settings, even where a single object would not need it.
+ */
 export class Kit {
   readonly mats: Record<MatName, Material>;
   private trash = new Set<{ dispose(): void }>();
@@ -63,9 +70,31 @@ export class Kit {
     this.mats = {
       paint: this.own(new MeshStandardMaterial({ vertexColors: true, roughness: 0.58, metalness: 0 })),
       metal: this.own(new MeshStandardMaterial({ vertexColors: true, roughness: 0.32, metalness: 0.72 })),
-      glass: this.own(new MeshStandardMaterial({ vertexColors: true, roughness: 0.06, metalness: 0, transparent: true, opacity: 0.26, depthWrite: false, side: DoubleSide })),
-      glow: this.own(new MeshBasicMaterial({ vertexColors: true, toneMapped: false })),
+      glass: this.own(new MeshStandardMaterial({ vertexColors: true, roughness: 0.06, metalness: 0, transparent: true, opacity: 0.3, depthWrite: false })),
+      glow: this.flat('#ffffff'),
     };
+  }
+
+  /** Plain colour that ignores light: screens, outlines, signal lights. */
+  flat(color: string, opacity = 1) {
+    return this.own(new MeshBasicMaterial({ color, vertexColors: true, toneMapped: false, transparent: true, opacity }));
+  }
+
+  /** Lit colour for one large surface. */
+  matt(color: string, roughness: number) {
+    return this.own(new MeshStandardMaterial({ color, vertexColors: true, roughness }));
+  }
+
+  /** Many copies of one shape in a single draw call; positions are filled in every frame. */
+  copies(g: BufferGeometry, m: Material, max: number, shadow = true) {
+    const im = this.own(new InstancedMesh(g, m, max));
+    im.instanceMatrix.setUsage(DynamicDrawUsage);
+    im.instanceColor = new InstancedBufferAttribute(new Float32Array(max * 3).fill(1), 3);
+    im.frustumCulled = false;
+    im.castShadow = shadow;
+    im.receiveShadow = shadow;
+    im.count = 0;
+    return im;
   }
 
   own<T extends { dispose(): void }>(x: T): T {
@@ -219,42 +248,14 @@ export function sweep(path: LinePath, s0: number, s1: number, outline: [number, 
   return tinted(g, color);
 }
 
-/** Flat strip along the route with a texture coordinate that follows the distance, so stripes can roll. */
-export function ribbon(path: LinePath, s0: number, s1: number, width: number, y: number, repeat: number): BufferGeometry {
-  const pts = path.sample(s0, s1, 0.1);
-  const pos: number[] = [], uv: number[] = [], nor: number[] = [], idx: number[] = [];
-  pts.forEach(({ s, p }, i) => {
-    for (const side of [-width / 2, width / 2]) {
-      pos.push(p.x - p.tz * side, y, p.z + p.tx * side);
-      nor.push(0, 1, 0);
-      uv.push(s / repeat, side < 0 ? 0 : 1);
-    }
-    if (i) { const a = (i - 1) * 2; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
-  });
-  const g = new BufferGeometry();
-  g.setAttribute('position', new BufferAttribute(new Float32Array(pos), 3));
-  g.setAttribute('normal', new BufferAttribute(new Float32Array(nor), 3));
-  g.setAttribute('uv', new BufferAttribute(new Float32Array(uv), 2));
-  g.setIndex(idx);
-  // Make sure it faces up whatever the travel direction.
-  const a = new Vector3().fromBufferAttribute(g.attributes.position as BufferAttribute, idx[0]);
-  const b = new Vector3().fromBufferAttribute(g.attributes.position as BufferAttribute, idx[1]);
-  const c = new Vector3().fromBufferAttribute(g.attributes.position as BufferAttribute, idx[2]);
-  if (b.sub(a).cross(c.sub(a)).y < 0) for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; }
-  g.setIndex(idx);
-  return g;
-}
-
 /** Small canvas-drawn texture; nothing is downloaded. */
-export function canvasTexture(w: number, h: number, draw: (c: CanvasRenderingContext2D) => void, repeat = false) {
+export function canvasTexture(w: number, h: number, draw: (c: CanvasRenderingContext2D) => void) {
   const cv = document.createElement('canvas');
   cv.width = w;
   cv.height = h;
   draw(cv.getContext('2d')!);
   const t = new CanvasTexture(cv);
   t.colorSpace = SRGBColorSpace;
-  if (repeat) t.wrapS = t.wrapT = RepeatWrapping;
-  t.anisotropy = 4;
   return t;
 }
 

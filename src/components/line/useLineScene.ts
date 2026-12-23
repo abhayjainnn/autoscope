@@ -11,8 +11,8 @@ import { rememberTooSlow, threeSupport } from '../../lib/threeSupport';
 export type SceneStatus = 'off' | 'loading' | 'ready' | 'failed';
 
 export interface LineSceneProps {
-  /** Start only when true, e.g. after the logo intro. The code itself is fetched right away. */
-  enabled: boolean;
+  /** The scene is built right away but stays hidden until this is true, e.g. while the logo intro plays. */
+  show: boolean;
   data: SceneData;
   mode: SceneMode;
   running: boolean;
@@ -37,11 +37,8 @@ export function useLineScene(host: RefObject<HTMLElement>, props: LineSceneProps
   const labels = useRef(new Map<string, HTMLElement>());
   const binders = useRef(new Map<string, (el: HTMLElement | null) => void>());
 
-  // Fetch early so that the model is ready when the intro ends.
-  useEffect(() => { if (support.use3d) load().catch(() => {}); }, [support]);
-
   useEffect(() => {
-    if (!support.use3d || !props.enabled) return;
+    if (!support.use3d) return;
     let gone = false;
     const stop = () => {
       scene.current?.dispose();
@@ -58,6 +55,7 @@ export function useLineScene(host: RefObject<HTMLElement>, props: LineSceneProps
           padding: p.padding,
           animate: support.animate,
           lowPower: support.lowPower,
+          hold: !p.show,
           onReady: () => { if (!gone) setStatus('ready'); },
           onFail: (why) => {
             if (gone) return;
@@ -82,7 +80,9 @@ export function useLineScene(host: RefObject<HTMLElement>, props: LineSceneProps
       gone = true;
       stop();
     };
-  }, [props.enabled, support, host]);
+  }, [support, host]);
+
+  useEffect(() => { if (props.show) scene.current?.begin(); }, [props.show]);
 
   const drawn = useRef(props.data);
   useEffect(() => {

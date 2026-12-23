@@ -42,6 +42,8 @@ export interface SceneOptions {
   animate: boolean;
   /** Phones and small machines start with less detail. */
   lowPower: boolean;
+  /** Prepare everything but show nothing until begin() is called, e.g. while an intro is playing. */
+  hold?: boolean;
   /** Room to keep free around the model, in pixels. */
   padding?: { top?: number; right?: number; bottom?: number; left?: number };
   onReady?: () => void;
@@ -53,6 +55,8 @@ export interface SceneOptions {
 
 /** What the React side may call. Implemented by LineScene. */
 export interface SceneHandle {
+  /** Shows a scene that was created with `hold`. */
+  begin(): void;
   setMode(mode: SceneMode): void;
   setRunning(running: boolean): void;
   setData(data: SceneData): void;

@@ -1,5 +1,5 @@
-import { Color, DynamicDrawUsage, Group, InstancedMesh, Matrix4, MeshStandardMaterial, SphereGeometry, Vector3, type BufferGeometry, type Material } from 'three';
-import { Builder, C, Kit, lerp } from './kit';
+import { Color, Group, Matrix4, MeshStandardMaterial, SphereGeometry, Vector3, type InstancedMesh, type Material } from 'three';
+import { Builder, C, Kit, lerp, tinted } from './kit';
 
 export interface PersonPose {
   x: number;
@@ -22,7 +22,6 @@ export interface PersonPose {
 const MAX = 48;
 const SHOULDER = 1.0;
 const HIP = 0.52;
-const WHITE = new Color('#ffffff');
 const _root = new Matrix4();
 const _a = new Matrix4();
 const _b = new Matrix4();
@@ -66,14 +65,9 @@ export class PeopleLayer {
     const make = (fill: (b: Builder) => void, mat: Material = kit.mats.paint) => {
       const b = new Builder(kit);
       fill(b);
-      const g: BufferGeometry = b.geometry();
-      const im = new InstancedMesh(g, mat, MAX);
-      im.instanceMatrix.setUsage(DynamicDrawUsage);
-      im.frustumCulled = false;
-      im.castShadow = true;
-      im.receiveShadow = mat === kit.mats.paint;
-      im.count = 0;
-      kit.own(im);
+      const solid = mat === kit.mats.paint;
+      const im = kit.copies(solid ? b.geometry() : tinted(b.geometry(), '#ffffff'), mat, MAX);
+      im.receiveShadow = solid;
       this.group.add(im);
       return im;
     };
@@ -81,9 +75,7 @@ export class PeopleLayer {
     this.cloth = make(addTorso);
     this.sleeves = make(addSleeves);
     this.hands = make(addHands);
-    this.cloth.setColorAt(0, WHITE);
-    this.sleeves.setColorAt(0, WHITE);
-    const pale = kit.own(new MeshStandardMaterial({ color: '#f3f5ea', roughness: 0.35, transparent: true, opacity: 0.62 }));
+    const pale = kit.own(new MeshStandardMaterial({ color: '#f3f5ea', vertexColors: true, roughness: 0.35, transparent: true, opacity: 0.62 }));
     this.paleBody = make((b) => { addFixed(b); addTorso(b); }, pale);
     this.paleArms = make((b) => { addSleeves(b); addHands(b); }, pale);
     this.all = [this.fixed, this.cloth, this.sleeves, this.hands, this.paleBody, this.paleArms];
@@ -120,7 +112,7 @@ export class PeopleLayer {
     for (const im of this.all) {
       im.count = im === this.paleBody || im === this.paleArms ? this.pale : this.solid;
       im.instanceMatrix.needsUpdate = true;
-      if (im.instanceColor) im.instanceColor.needsUpdate = true;
+      if (im === this.cloth || im === this.sleeves) im.instanceColor!.needsUpdate = true;
     }
   }
 }

@@ -109,12 +109,13 @@ export default function Analysis() {
     : null;
   const afterBottleneck = after?.analysis.bottleneckId ? after.line.stations.find((s) => s.id === after.analysis.bottleneckId) : undefined;
   const afterName = afterBottleneck?.name ?? 'One station';
+  const planned = bundle.portfolio.selected.length;
   const backlog = backlogPerShift(line, la, profile.hoursPerShift);
   const story =
     mode === 'after' && after
-      ? `Same demand, with ${bundle.portfolio.selected.length} projects from your plan installed. ${after.analysis.taktGapPct > 0 ? `${afterName} still limits the line.` : `The line can now run ${num(after.analysis.lineRatePerMin, 1)} ${line.unitName} a minute; ${num(line.targetRatePerMin)} are needed.`}`
+      ? `Same demand, with ${planned === 1 ? 'the project' : `the ${planned} projects`} from your plan installed. ${after.analysis.taktGapPct > 0 ? `${afterName} still limits the line.` : `The line can now run ${num(after.analysis.lineRatePerMin, 1)} ${line.unitName} a minute; ${num(line.targetRatePerMin, 1)} are needed.`}`
       : short && bottleneck
-        ? `${bottleneck.name} manages ${num(la.lineRatePerMin, 1)} of the ${num(line.targetRatePerMin)} ${line.unitName} needed each minute, so the line falls about ${num(backlog)} ${line.unitName} behind every shift. The queue is shown as it looks once it has built up.`
+        ? `${bottleneck.name} manages ${num(la.lineRatePerMin, 1)} of the ${num(line.targetRatePerMin, 1)} ${line.unitName} needed each minute, so the line falls about ${num(backlog)} ${line.unitName} behind every shift. The queue is shown as it looks once it has built up.`
         : `Every station keeps up with demand.${bottleneck ? ` ${bottleneck.name} is the tightest.` : ''}`;
 
   return (
@@ -170,7 +171,7 @@ export default function Analysis() {
           </div>
         }
       >
-        <p className="-mt-2 mb-3 max-w-4xl text-[13px] leading-relaxed text-ink-600">{story}</p>
+        <p className="-mt-2 mb-3 min-h-[4lh] max-w-4xl text-[13px] leading-relaxed text-ink-600 sm:min-h-[2lh]">{story}</p>
         <LineTwin line={line} bundle={bundle} after={after} sector={profile.subSector} catalog={catalog} mode={mode === 'after' && after ? 'after' : 'today'} running={running} />
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-ink-500">
           <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded bg-emerald-500" /> &lt; 85% utilized</span>

@@ -71,7 +71,7 @@ export function casePacker(kit: Kit, o: StationOptions): StationModel {
       extras: (f, draw) => {
         const m = packTimeline(Math.max(0, f.progress));
         if (f.progress >= 0 && !m.done) draw.emptyCase(0, BELT_Y - 0.005, lerp(1.12, 0, m.slide));
-        if (f.progress < 0 || m.slide > 0.95) draw.emptyCase(0, BELT_Y - 0.005, lerp(1.6, 1.12, f.progress < 0 ? 1 : ramp(f.progress, 0.84, 1)));
+        if (f.progress < 0 || m.slide > 0.95) draw.emptyCase(0, BELT_Y - 0.005, lerp(1.2, 1.12, f.progress < 0 ? 1 : ramp(f.progress, 0.84, 1)));
       },
       update: (f) => {
         const p = f.progress;
@@ -308,6 +308,7 @@ export function transport(kit: Kit, o: StationOptions): StationModel {
   root.add(truck);
   const grip = amr ? 0 : 1.02; // distance between the vehicle and the pallet it carries
   const home = amr ? 1.9 : 2.25;
+  const under = (o.loadY ?? LOW_Y) - 0.08;
   let tx = home;
   let lift = 0;
   return {
@@ -319,7 +320,8 @@ export function transport(kit: Kit, o: StationOptions): StationModel {
       tx = p >= 0.5 ? goal : damp(tx, goal, 7, f.dt);
       lift = damp(lift, p > 0.5 && p < 0.97 ? 0.13 : 0, 9, f.dt);
       truck.position.set(tx, 0, 0);
-      if (forks) forks.position.y = LOW_Y - 0.08 + lift;
+      if (forks) forks.position.y = under + lift;
+      else truck.position.y = Math.max(0, under - LOW_Y + 0.08);
     },
     item: (f, out) => {
       const p = f.progress;

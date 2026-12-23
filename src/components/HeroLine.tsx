@@ -15,8 +15,6 @@ import afterPicture from '../assets/hero-line-after.webp';
 const SHOWN = ['fill', 'label', 'insp', 'pack', 'pal'];
 const TODAY_SECONDS = 9;
 const AFTER_SECONDS = 11;
-/** Show the still picture only if the 3D model is not there by then. */
-const PATIENCE_MS = 1200;
 
 /** Everything the homepage shows is computed from the demo company, so it always matches the live demo. */
 function demoStory() {
@@ -59,10 +57,10 @@ function Tag({ tone, title, sub, visible, innerRef, wideOnly }: { tone: 'bad' | 
 function Figure({ label, value, hint, tone, swap, className = '' }: { label: string; value: ReactNode; hint: string; tone: string; swap: string; className?: string }) {
   return (
     <div className={`rounded-2xl border border-ink-100 bg-white px-3 py-2.5 shadow-xl shadow-brand-900/10 sm:px-4 sm:py-3 ${className}`}>
-      <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">{label}</div>
+      <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">{label}</div>
       {/* A new key restarts the short fade when the story switches */}
       <div key={swap} className={`animate-fade-up font-display motion-reduce:animate-none text-lg font-semibold tabular-nums sm:text-xl ${tone}`}>{value}</div>
-      <div className="text-[10px] leading-tight text-ink-400">{hint}</div>
+      <div className="text-[10px] leading-tight text-ink-500">{hint}</div>
     </div>
   );
 }
@@ -75,9 +73,9 @@ export default function HeroLine({ start }: { start: boolean }) {
   const [playing, setPlaying] = useState(true);
   const host = useRef<HTMLDivElement>(null);
   const [wide] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
-  const [waited, setWaited] = useState(false);
+  const [pictured, setPictured] = useState(false);
   const { status, label, animate } = useLineScene(host, {
-    enabled: start, data: story.data, mode, running: playing, view: 'hero', padding: wide ? PAD_WIDE : PAD_NARROW, pictureShown: waited,
+    show: start, data: story.data, mode, running: playing, view: 'hero', padding: wide ? PAD_WIDE : PAD_NARROW, pictureShown: pictured,
   });
   const live = status === 'ready';
   // Labels and figures change once the machines have actually arrived.
@@ -86,12 +84,13 @@ export default function HeroLine({ start }: { start: boolean }) {
     const t = setTimeout(() => setTold(mode), live && animate ? 1300 : 0);
     return () => clearTimeout(t);
   }, [mode, live, animate]);
-  const picture = !live && (waited || status === 'off' || status === 'failed');
+  // Normally the model is ready when the intro ends. If it is not, a picture of it bridges the gap.
+  const picture = start && !live;
   useEffect(() => {
-    if (!start || live) return;
-    const t = setTimeout(() => setWaited(true), PATIENCE_MS);
+    if (!picture || pictured) return;
+    const t = setTimeout(() => setPictured(true), 120);
     return () => clearTimeout(t);
-  }, [start, live]);
+  }, [picture, pictured]);
   const today = mode === 'today';
   const before = told === 'today';
   const settled = told === mode;
@@ -113,8 +112,8 @@ export default function HeroLine({ start }: { start: boolean }) {
     <>
       <Figure
         swap={told} label="Line speed" tone={before ? 'text-rose-600' : 'text-emerald-600'} hint="cases a minute"
-        value={<>{num(before ? line.lineRatePerMin : after.lineRatePerMin, 1)}<span className="font-sans text-xs font-medium text-ink-400"> / {num(target)}<span className="hidden lg:inline"> needed</span></span></>}
-        className="lg:absolute lg:right-6 lg:top-[15%] xl:right-12"
+        value={<>{num(before ? line.lineRatePerMin : after.lineRatePerMin, 1)}<span className="font-sans text-xs font-medium text-ink-500"> / {num(target)}<span className="hidden lg:inline"> needed</span></span></>}
+        className="lg:absolute lg:left-6 lg:top-[7%] xl:left-12"
       />
       {before
         ? <Figure swap={told} label="Behind every shift" tone="text-ink-900" value={`~${num(story.backlog)} cases`} hint="at the bottleneck" className="lg:absolute lg:bottom-[11%] lg:left-6 xl:left-12" />
@@ -134,12 +133,12 @@ export default function HeroLine({ start }: { start: boolean }) {
       <div role="group" aria-label="3D model of the demo packaging line" className="relative order-2 -mx-4 mt-2 h-[78vw] max-h-[460px] md:-mx-8 lg:mx-0 lg:mt-0 lg:h-full lg:max-h-none">
         <p className="sr-only">{summary}</p>
         <div className="absolute inset-0 isolate overflow-hidden">
-          {/* Still picture of the same scene: first impression while 3D loads, and the fallback without it */}
+          {/* Still picture of the same scene, same framing: bridges slow loading and stands in where 3D is not possible */}
           <img
             src={today ? todayPicture : afterPicture} alt="" width={1290} height={1020}
-            className={`absolute inset-0 h-full w-full object-contain transition-opacity duration-500 ${picture ? 'opacity-100' : 'opacity-0'}`}
+            className={`absolute left-0 top-1/2 h-auto w-full max-w-none -translate-y-1/2 ${picture ? 'opacity-100' : 'opacity-0'}`}
           />
-          <div ref={host} className={`absolute inset-0 transition-opacity duration-500 ${live ? 'opacity-100' : 'opacity-0'}`} />
+          <div ref={host} className={`absolute inset-0 ${pictured ? '' : 'transition-opacity duration-500'} ${live ? 'opacity-100' : 'opacity-0'}`} />
           {live && (
             <div className="pointer-events-none absolute inset-0" aria-hidden="true">
               {jam && (

@@ -130,10 +130,12 @@ export function fillLane(S: FlowState, i: number, count: number) {
   const lane = S.lanes[i];
   if (!lane) return;
   const want = Math.min(count, g.cap[i]);
+  const near = g.spacing[i] * (g.rows === 1 ? 0.98 : 0.6);
   for (let k = 0; k < want; k++) {
     const p = slotPos(S, i, k);
-    const taken = lane.filter((it) => it.dying === 0 && Math.abs(it.pos - p) < g.spacing[i] * 0.6).length;
+    const taken = lane.filter((it) => it.dying === 0 && Math.abs(it.pos - p) < near).length;
     if (taken > k % g.rows) continue;
+    if (S.proc[i] && Math.abs(S.proc[i]!.pos - p) < near) continue; // one is just moving in
     lane.push(spawn(S, i, p, loadBefore(S, i), 'lane'));
   }
   lane.sort((a, b) => b.pos - a.pos || a.id - b.id);
@@ -147,6 +149,17 @@ export function clearLane(S: FlowState, i: number, keep = 1) {
   const extra = alive.slice(keep);
   // The end of the queue disappears first, like a jam clearing.
   extra.forEach((it, k) => { it.dying = EPS - (extra.length - 1 - k) * 0.12; if (it.dying >= 0) it.dying = EPS; });
+}
+
+/** Finishes all fading at once, for when the picture changes while time stands still. */
+export function settleFades(S: FlowState) {
+  for (const it of [...S.items.values()]) {
+    if (it.dying === 0) { it.age = Math.max(it.age, 1); continue; }
+    S.items.delete(it.id);
+    const lane = S.lanes[it.st];
+    const at = lane.indexOf(it);
+    if (at >= 0) lane.splice(at, 1);
+  }
 }
 
 function release(S: FlowState, i: number, it: FlowItem): boolean {
@@ -171,7 +184,9 @@ function tick(S: FlowState, dt: number) {
 
   // Arrivals at the target rate.
   S.accum = Math.min(1 + EPS, S.accum + dt * S.cfg.arrivalsPerSec);
-  if (S.accum >= 1 && waiting(S.lanes[0]) < g.cap[0]) {
+  const tail = S.lanes[0][S.lanes[0].length - 1];
+  const room = !tail || tail.dying > 0 || tail.pos - g.start >= g.spacing[0] - EPS;
+  if (S.accum >= 1 && room && waiting(S.lanes[0]) < g.cap[0]) {
     S.accum -= 1;
     S.lanes[0].push(spawn(S, 0, g.start, 1, 'lane'));
   }
@@ -185,7 +200,7 @@ function tick(S: FlowState, dt: number) {
       it.rem -= dt;
       it.pos = glide(g.head[i], g.center[i], 1 - it.rem / it.total);
       if (it.rem <= 0) {
-        const over = -it.rem;
+        const over = S.blocked[i] ? 0 : -it.rem;
         it.pos = g.center[i];
         if (b > 1) {
           S.acc[i] += it.weight;
@@ -226,7 +241,10 @@ function tick(S: FlowState, dt: number) {
     for (const it of S.lanes[i]) {
       if (it.dying > 0) continue;
       const before = ahead[k - g.rows];
-      const limit = before ? Math.min(before.pos - g.spacing[i], slotPos(S, i, k)) : g.head[i];
+      const inside = S.proc[i];
+      const limit = before
+        ? Math.min(before.pos - g.spacing[i], slotPos(S, i, k))
+        : Math.min(g.head[i], inside && k === 0 ? inside.pos - g.spacing[i] : Infinity);
       it.pos = Math.max(it.pos, Math.min(limit, it.pos + g.speed * dt));
       it.slot = k;
       ahead.push(it);
