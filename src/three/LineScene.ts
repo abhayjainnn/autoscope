@@ -1,0 +1,1106 @@
+import {
+  BackSide, Box3, BoxGeometry, Color, CylinderGeometry, DirectionalLight, DynamicDrawUsage, ExtrudeGeometry, FrontSide, Group, HemisphereLight, InstancedMesh,
+  MathUtils, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, NeutralToneMapping, PCFSoftShadowMap, PerspectiveCamera, PlaneGeometry,
+  PMREMGenerator, Quaternion, Raycaster, RingGeometry, Scene, Shape, ShapeGeometry, SRGBColorSpace, Vector2, Vector3, WebGLRenderer,
+  type BufferGeometry, type Texture,
+} from 'three';
+import {
+  clearLane, createFlow, fillLane, progressAt, serviceSeconds, stepFlow, warmUp, type FlowState,
+} from '../components/line/flowSim';
+import { BELT_W, BELT_Y, Builder, C, CASE, Kit, LOW_Y, canvasTexture, clamp01, damp, easeOutBack, lerp, ramp, ribbon, sweep } from './kit';
+import { oliveTree, palletStack } from './decor';
+import { buildLayout, type LineLayout, type PlacedStation, type StationSlot } from './path';
+import { PeopleLayer } from './people';
+import { ProductLayer } from './products';
+import type { SceneData, SceneHandle, SceneMode, SceneOptions, SceneState, SceneStation } from './sceneTypes';
+import { FOOTPRINT, buildStation, techShows, type ItemPose, type StationFrame, type StationModel, type UnitForm, type WorkPose } from './stations';
+import { PALLET_X } from './stations/endOfLine';
+
+// ---------------------------------------------------------------- pacing
+/** Cases per second on screen at the target rate. Real lines are slower; the caption says how much. */
+export const SCENE_ARRIVALS = 0.6;
+const TRAVEL = 1.7;
+const CASES_PER_PALLET = 12;
+const CASE_GAP = 0.69;
+const PALLET_GAP = 1.55;
+const LANE = 0.62;
+const QUEUE_ROOM = 3.1;
+const QUEUE_SHOWN = 8;
+const SWAP_SECONDS = 1.15;
+const SWAP_STAGGER = 0.42;
+
+export const VIEWS = {
+  hero: { az: 42, el: 33, fov: 24 },
+  analysis: { az: 14, el: 37, fov: 24 },
+};
+
+const WHITE = new Color('#ffffff');
+const TONE = { good: new Color(C.good), warn: new Color(C.warn), bad: new Color(C.bad) };
+const toneOf = (u: number) => (u >= 1 ? TONE.bad : u >= 0.85 ? TONE.warn : TONE.good);
+
+interface Entry {
+  now: SceneStation;
+  later: SceneStation;
+  at: PlacedStation;
+  group: Group;
+  today: StationModel;
+  /** Model with the new technology, when it looks different. */
+  after: StationModel | null;
+  /** 0 = today, 1 = after automation. */
+  mix: number;
+  goal: number;
+  delay: number;
+  retuned: boolean;
+  frame: StationFrame;
+  edge: MeshBasicMaterial;
+  floor: MeshStandardMaterial;
+  tone: Color;
+  heat: number;
+  box: Box3;
+  hover: number;
+}
+
+/** Appearance of units on their way to (or at) each station. */
+interface Stage {
+  form: UnitForm;
+  full: boolean;
+  lid: boolean;
+  label: boolean;
+  film: boolean;
+}
+
+const _m = new Matrix4();
+const _q = new Quaternion();
+const _up = new Vector3(0, 1, 0);
+const _v = new Vector3();
+const _s = new Vector3();
+const _c = new Color();
+const _pose: ItemPose = { x: 0, y: 0, z: 0, yaw: 0, scale: 1, visible: true, form: null, full: null, film: null };
+const _work: WorkPose = { reach: 0, lean: 0, dx: 0, dz: 0, dyaw: 0, bob: 0 };
+
+const roundedRect = (w: number, d: number, r: number) => {
+  const s = new Shape();
+  const x = -w / 2, y = -d / 2, k = Math.min(r, w / 2, d / 2);
+  s.moveTo(x + k, y).lineTo(x + w - k, y).quadraticCurveTo(x + w, y, x + w, y + k).lineTo(x + w, y + d - k).quadraticCurveTo(x + w, y + d, x + w - k, y + d)
+    .lineTo(x + k, y + d).quadraticCurveTo(x, y + d, x, y + d - k).lineTo(x, y + k).quadraticCurveTo(x, y, x + k, y);
+  return s;
+};
+
+/** Soft studio light for reflections, built from a few glowing panels. */
+function studioLight(renderer: WebGLRenderer): Texture {
+  const s = new Scene();
+  const bin: { dispose(): void }[] = [];
+  const add = (w: number, h: number, d: number, x: number, y: number, z: number, color: string, power: number, inside = false) => {
+    const g = new BoxGeometry(w, h, d);
+    const m = new MeshBasicMaterial({ color: new Color(color).multiplyScalar(power), side: inside ? BackSide : FrontSide });
+    const mesh = new Mesh(g, m);
+    mesh.position.set(x, y, z);
+    s.add(mesh);
+    bin.push(g, m);
+  };
+  add(24, 16, 24, 0, 6, 0, '#d6d3c8', 0.62, true);
+  add(24, 0.1, 24, 0, -1.9, 0, '#a19b88', 0.5);
+  add(11, 0.1, 8, -1, 12.5, 1, '#fffcf4', 5.5);
+  add(0.1, 6, 9, -11, 5, 2, '#fff7e8', 3.2);
+  add(0.1, 4, 5, 11, 5, -3, '#eef3e0', 1.8);
+  add(8, 3.5, 0.1, 3, 5, 11, '#fffaf0', 1.6);
+  const pm = new PMREMGenerator(renderer);
+  const t = pm.fromScene(s, 0.035).texture;
+  pm.dispose();
+  for (const x of bin) x.dispose();
+  return t;
+}
+
+export class LineScene implements SceneHandle {
+  readonly canvas: HTMLCanvasElement;
+  private renderer: WebGLRenderer;
+  private scene = new Scene();
+  private camera: PerspectiveCamera;
+  private sun = new DirectionalLight('#fff7ea', 2.15);
+  private env: Texture;
+  private data: SceneData;
+  private mode: SceneMode;
+
+  // Rebuilt whenever the line changes
+  private kit!: Kit;
+  private content!: Group;
+  private layout!: LineLayout;
+  private entries: Entry[] = [];
+  private flowIndex: number[] = [];
+  private flow!: FlowState;
+  private stages: Stage[] = [];
+  private products!: ProductLayer;
+  private people!: PeopleLayer;
+  private lamps!: InstancedMesh;
+  private beltTex: Texture | null = null;
+  private pulses: { mesh: Mesh; mat: MeshBasicMaterial; t: number }[] = [];
+  private fitPoints: Vector3[] = [];
+
+  // Camera
+  private target = new Vector3();
+  private dist = 30;
+  private az = 0;
+  private el = 0;
+  private userAz = 0;
+  private userEl = 0;
+  private wantAz = 0;
+  private wantEl = 0;
+  private lookX = 0;
+  private lookY = 0;
+  private pointerX = 0;
+  private pointerY = 0;
+  private entrance: number;
+  /** 0 = whole line, 1 = close to the chosen machine. */
+  private focus = 0;
+  private focusAt = new Vector3();
+
+  // Loop
+  private raf = 0;
+  private last = 0;
+  private clock = 0;
+  private running = true;
+  private onScreen = true;
+  private dirty = true;
+  private started = false;
+  private disposed = false;
+  private w = 0;
+  private h = 0;
+  private quality: number;
+  private watch = { skip: 1.5, n: 0, sum: 0 };
+  private lastProduced = -1;
+  private hovered: string | null = null;
+  private selected: string | null = null;
+  private labels = new Map<string, HTMLElement>();
+  private cleanups: (() => void)[] = [];
+
+  constructor(private host: HTMLElement, private opts: SceneOptions) {
+    this.data = opts.data;
+    this.mode = opts.data.after ? opts.mode : 'today';
+    this.quality = opts.lowPower ? 1 : 2;
+    this.entrance = opts.animate ? 0 : 1;
+
+    this.canvas = document.createElement('canvas');
+    Object.assign(this.canvas.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', display: 'block', touchAction: 'pan-y', outline: 'none' });
+    this.canvas.setAttribute('aria-hidden', 'true');
+    this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.toneMapping = NeutralToneMapping;
+    this.renderer.toneMappingExposure = 1;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = PCFSoftShadowMap;
+    host.appendChild(this.canvas);
+
+    const v = VIEWS[opts.view];
+    this.camera = new PerspectiveCamera(v.fov, 1, 1, 200);
+    this.env = studioLight(this.renderer);
+    this.scene.environment = this.env;
+    this.scene.environmentIntensity = 0.55;
+    this.scene.add(new HemisphereLight('#fbfaf4', '#a9a48e', 0.5), this.sun, this.sun.target);
+    this.sun.castShadow = true;
+    this.sun.shadow.bias = -0.0005;
+    this.sun.shadow.normalBias = 0.03;
+    this.sun.shadow.radius = 3.5;
+
+    this.measure();
+    this.build();
+    this.listen();
+    this.applyQuality();
+    this.wake();
+  }
+
+  // ================================================================ public
+  setMode(mode: SceneMode) {
+    if (mode === this.mode || (mode === 'after' && !this.data.after)) return;
+    this.mode = mode;
+    const goal = mode === 'after' ? 1 : 0;
+    const rank = new Map(this.data.order.map((id, i) => [id, i]));
+    for (const e of this.entries) {
+      const i = rank.get(e.now.id) ?? 0;
+      const n = this.data.order.length;
+      e.goal = goal;
+      e.delay = this.opts.animate ? (goal ? i : Math.max(0, n - 1 - i)) * SWAP_STAGGER * (n > 4 ? 0.6 : 1) : 0;
+      if (!this.opts.animate) { e.mix = goal; this.retune(e); }
+    }
+    this.wake();
+  }
+
+  setRunning(running: boolean) {
+    this.running = running;
+    this.wake();
+  }
+
+  setData(data: SceneData) {
+    this.data = data;
+    if (!data.after) this.mode = 'today';
+    this.build();
+    this.wake();
+  }
+
+  setSelected(id: string | null) {
+    this.selected = id;
+    if (!this.opts.animate) this.focus = 0;
+    this.wake();
+  }
+
+  skipEntrance() {
+    this.entrance = 1;
+  }
+
+  bindLabel(id: string, el: HTMLElement | null) {
+    if (el) this.labels.set(id, el);
+    else this.labels.delete(id);
+    this.dirty = true;
+    this.wake();
+  }
+
+  /** Moves scene time forward at once (used for still pictures and tests). */
+  advance(seconds: number) {
+    for (let t = 0; t < seconds - 1e-6; t += 1 / 60) this.update(1 / 60);
+    this.draw();
+  }
+
+  stats() {
+    const { render, memory } = this.renderer.info;
+    return { calls: render.calls, triangles: render.triangles, geometries: memory.geometries, textures: memory.textures, rows: this.layout.rows, quality: this.quality };
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    for (const f of this.cleanups) f();
+    this.clear();
+    this.env.dispose();
+    this.sun.shadow.map?.dispose();
+    this.renderer.dispose();
+    this.renderer.forceContextLoss(); // free the graphics context now, browsers only allow a few
+    this.canvas.remove();
+    this.labels.clear();
+  }
+
+  // ================================================================ building
+  private clear() {
+    if (!this.kit) return;
+    this.scene.remove(this.content);
+    this.content.traverse((o) => { if (o instanceof InstancedMesh) o.dispose(); });
+    this.kit.dispose();
+    this.entries = [];
+    this.pulses = [];
+  }
+
+  private slots(state: SceneState): StationSlot[] {
+    return state.stations.map((s) => {
+      const f = FOOTPRINT[s.type];
+      return { flow: s.inFlow, before: f.before + LANE, after: f.after, queue: s.inFlow && s.utilization >= 1 ? QUEUE_ROOM : 0 };
+    });
+  }
+
+  /** Tries different row lengths and keeps the one that shows the line largest in the space available. */
+  private pickLayout(): LineLayout {
+    const slots = this.slots(this.data.today);
+    const flow = slots.filter((s) => s.flow);
+    const total = flow.reduce((a, s) => a + s.before + s.after + s.queue, 0) + 2;
+    const shortest = Math.max(4, ...flow.map((s) => s.before + s.after));
+    let best: LineLayout | null = null;
+    let bestDist = Infinity;
+    for (let len = Math.min(shortest + 1, total); len <= total + 0.8; len += 0.75) {
+      const l = buildLayout(slots, len);
+      const d = this.fit(this.cornersOf(l)).dist * (1 + 0.015 * l.rows);
+      if (d < bestDist - 0.05) { bestDist = d; best = l; }
+    }
+    return best ?? buildLayout(slots, total);
+  }
+
+  private plate(l: LineLayout) {
+    const px = 1.0, back = 1.7, front = 1.85;
+    return { x0: l.minX - px, x1: l.maxX + px, z0: l.minZ - back, z1: l.maxZ + front };
+  }
+
+  private cornersOf(l: LineLayout): Vector3[] {
+    const p = this.plate(l);
+    const pts: Vector3[] = [];
+    for (const x of [p.x0, p.x1]) for (const z of [p.z0, p.z1]) pts.push(new Vector3(x, -0.25, z));
+    this.data.today.stations.forEach((s, i) => {
+      const at = l.placed[i], h = FOOTPRINT[s.type].tall;
+      pts.push(new Vector3(at.x - 0.5, h, at.z - 0.4), new Vector3(at.x + 0.5, h, at.z - 0.4));
+    });
+    return pts;
+  }
+
+  private build() {
+    this.clear();
+    const kit = (this.kit = new Kit());
+    const root = (this.content = new Group());
+    this.scene.add(root);
+    const l = (this.layout = this.pickLayout());
+    this.fitPoints = this.cornersOf(l);
+
+    this.buildFloor(l);
+    this.products = new ProductLayer(kit, this.data.sector);
+    this.people = new PeopleLayer(kit);
+    root.add(this.products.group, this.people.group);
+
+    const later = this.data.after?.stations;
+    const goal = this.mode === 'after' ? 1 : 0;
+    this.entries = this.data.today.stations.map((now, i) => {
+      const next = later?.find((s) => s.id === now.id) ?? now;
+      const at = l.placed[i];
+      const group = new Group();
+      group.position.set(at.x, 0, at.z);
+      group.scale.x = at.dir;
+      root.add(group);
+      const today = buildStation(kit, { type: now.type, level: now.level, tech: null });
+      const after = techShows(next.tech, now.type) ? buildStation(kit, { type: now.type, level: now.level, tech: next.tech }) : null;
+      group.add(today.root);
+      if (after) group.add(after.root);
+
+      const foot = FOOTPRINT[now.type];
+      const w = foot.before + foot.after - 0.12, cx = (foot.after - foot.before) / 2;
+      const edge = kit.own(new MeshBasicMaterial({ color: C.good, toneMapped: false }));
+      const floor = kit.own(new MeshStandardMaterial({ color: C.zone, roughness: 0.85 }));
+      const flat = (gw: number, gd: number, r: number, y: number, m: MeshStandardMaterial | MeshBasicMaterial) => {
+        const mesh = new Mesh(kit.own(new ShapeGeometry(roundedRect(gw, gd, r), 6)), m);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.set(at.x + at.dir * cx, y, at.z);
+        mesh.receiveShadow = true;
+        root.add(mesh);
+      };
+      flat(w + 0.09, foot.depth + 0.09, 0.3, 0.006, edge);
+      flat(w - 0.03, foot.depth - 0.03, 0.25, 0.012, floor);
+      const box = new Box3(new Vector3(at.x - w / 2 + at.dir * cx, 0, at.z - foot.depth / 2), new Vector3(at.x + w / 2 + at.dir * cx, Math.max(1.6, today.top), at.z + foot.depth / 2));
+      const s = goal ? next : now;
+      return {
+        now, later: next, at, group, today, after, mix: goal, goal, delay: 0, retuned: goal === 1,
+        frame: { t: 0, dt: 0, progress: -1, active: s.inFlow ? 1 : 0.6, acc: 0, batch: 1 },
+        edge, floor, tone: toneOf(s.utilization).clone(), heat: 0, box, hover: 0,
+      };
+    });
+
+    this.buildFlow(l);
+    this.buildBelts(l);
+    this.buildDecor(l);
+
+    const lens = kit.own(new CylinderGeometry(0.052, 0.052, 0.13, 14));
+    lens.translate(0, 0.065, 0);
+    this.lamps = new InstancedMesh(lens, kit.own(new MeshBasicMaterial({ toneMapped: false })), Math.max(1, this.entries.length));
+    this.lamps.instanceMatrix.setUsage(DynamicDrawUsage);
+    this.lamps.frustumCulled = false;
+    this.lamps.setColorAt(0, TONE.good);
+    root.add(this.lamps);
+
+    for (let i = 0; i < 4; i++) {
+      const mat = kit.own(new MeshBasicMaterial({ color: C.good, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
+      const mesh = new Mesh(kit.own(new RingGeometry(0.86, 1, 48)), mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.y = 0.03;
+      mesh.visible = false;
+      root.add(mesh);
+      this.pulses.push({ mesh, mat, t: 1 });
+    }
+
+    this.placeSun(l);
+    this.refit();
+    this.dirty = true;
+  }
+
+  private buildFloor(l: LineLayout) {
+    const kit = this.kit;
+    const p = this.plate(l);
+    const w = p.x1 - p.x0, d = p.z1 - p.z0, cx = (p.x0 + p.x1) / 2, cz = (p.z0 + p.z1) / 2;
+    const g = kit.own(new ExtrudeGeometry(roundedRect(w - 0.12, d - 0.12, 0.85), { depth: 0.2, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.06, bevelSegments: 3, curveSegments: 12 }));
+    g.rotateX(-Math.PI / 2);
+    const slab = new Mesh(g, kit.own(new MeshStandardMaterial({ color: C.plate, roughness: 0.82 })));
+    slab.position.set(cx, -0.25, cz);
+    slab.receiveShadow = true;
+    this.content.add(slab);
+
+    // Painted walkway along the front edge
+    const n = Math.floor((w - 2.4) / 0.95);
+    const dashes: Shape[] = [];
+    for (let i = 0; i < n; i++) {
+      const x = (i - (n - 1) / 2) * 0.95;
+      dashes.push(new Shape([new Vector2(x - 0.29, -0.045), new Vector2(x + 0.29, -0.045), new Vector2(x + 0.29, 0.045), new Vector2(x - 0.29, 0.045)]));
+    }
+    const lines = new Mesh(kit.own(new ShapeGeometry(dashes)), kit.own(new MeshStandardMaterial({ color: C.sand, roughness: 0.8 })));
+    lines.rotation.x = -Math.PI / 2;
+    lines.position.set(cx, 0.01, p.z1 - 0.19);
+    lines.receiveShadow = true;
+    this.content.add(lines);
+
+    // Soft shadow under the whole model, so it appears to float on the page
+    const blob = kit.own(canvasTexture(256, 256, (c) => {
+      const grad = c.createRadialGradient(128, 128, 30, 128, 128, 128);
+      grad.addColorStop(0, 'rgba(53,48,32,0.50)');
+      grad.addColorStop(0.55, 'rgba(53,48,32,0.20)');
+      grad.addColorStop(1, 'rgba(53,48,32,0)');
+      c.fillStyle = grad;
+      c.fillRect(0, 0, 256, 256);
+    }));
+    const shade = new Mesh(kit.own(new PlaneGeometry(w * 1.24, d * 1.36)), kit.own(new MeshBasicMaterial({ map: blob, transparent: true, depthWrite: false, toneMapped: false })));
+    shade.rotation.x = -Math.PI / 2;
+    shade.position.set(cx - w * 0.01, -0.6, cz + d * 0.03);
+    shade.renderOrder = -1;
+    this.content.add(shade);
+  }
+
+  private service(state: SceneState, s: SceneStation) {
+    return serviceSeconds(s.effRate, state.targetRate, SCENE_ARRIVALS, s.inFlow);
+  }
+
+  private buildFlow(l: LineLayout) {
+    const st = this.data.today.stations;
+    const idx = (this.flowIndex = st.map((s, i) => (s.inFlow ? i : -1)).filter((i) => i >= 0));
+    const state = this.mode === 'after' && this.data.after ? this.data.after : this.data.today;
+    const byId = new Map(state.stations.map((s) => [s.id, s]));
+    const types = idx.map((i) => st[i].type);
+    const pal = types.indexOf('palletizing');
+    const pack = types.indexOf('case_packing');
+    const wrap = types.indexOf('stretch_wrapping');
+    const fill = types.indexOf('filling');
+    const cap = types.indexOf('capping');
+    const lab = types.indexOf('labelling');
+    const lidFrom = cap >= 0 ? cap : fill;
+    this.stages = idx.map((_, k) => ({
+      form: pal >= 0 && k > pal ? 'pallet' : (pack >= 0 && k > pack) || (pack < 0 && k === pal) ? 'case' : 'unit',
+      full: k > fill,
+      lid: k > lidFrom,
+      label: lab < 0 || (pack >= 0 && lab > pack) || k > lab,
+      film: wrap >= 0 && k > wrap,
+    }));
+    const head: number[] = [], center: number[] = [], cap2: number[] = [], spacing: number[] = [], batch: number[] = [], loadPos: number[] = [], service: number[] = [];
+    idx.forEach((i, k) => {
+      const f = FOOTPRINT[st[i].type];
+      const s = l.placed[i].s;
+      const gap = this.stages[k].form === 'pallet' ? PALLET_GAP : CASE_GAP;
+      const h = s - f.before - (this.stages[k].form === 'pallet' ? 0.5 : 0.12);
+      const prev = k > 0 ? l.placed[idx[k - 1]].s + FOOTPRINT[st[idx[k - 1]].type].after - 0.1 : 0;
+      head.push(h);
+      center.push(s);
+      spacing.push(gap);
+      cap2.push(Math.max(1, Math.min(10, Math.floor((h - prev) / gap) + 1)));
+      batch.push(k === pal ? CASES_PER_PALLET : 1);
+      loadPos.push(k === pal ? s + PALLET_X : s);
+      service.push(this.service(state, byId.get(st[i].id) ?? st[i]));
+    });
+    const lastType = types[types.length - 1];
+    this.flow = createFlow({
+      geometry: { start: Math.min(0, head[0] ?? 0), end: l.path.length - 0.35, head, center, cap: cap2, spacing, rows: 1, speed: TRAVEL },
+      service, batch, loadPos, lastConsumes: lastType === 'internal_transport', arrivalsPerSec: SCENE_ARRIVALS,
+    });
+    if (pal >= 0) this.flow.acc[pal] = 5;
+    if (idx.length) {
+      this.prefill(this.mode === 'today');
+      warmUp(this.flow, 34);
+      this.prefill(this.mode === 'today');
+      warmUp(this.flow, 1.5);
+    }
+  }
+
+  /** Shows the queue in front of every station that cannot keep up. */
+  private prefill(on: boolean) {
+    if (!on) return;
+    this.flowIndex.forEach((i, k) => {
+      if (this.data.today.stations[i].utilization >= 1) fillLane(this.flow, k, QUEUE_SHOWN);
+    });
+  }
+
+  private buildBelts(l: LineLayout) {
+    const kit = this.kit;
+    const st = this.data.today.stations;
+    const idx = this.flowIndex;
+    if (!idx.length) return;
+    const first = l.placed[idx[0]], firstType = st[idx[0]].type;
+    const lastIdx = idx[idx.length - 1];
+    const palK = idx.findIndex((i) => st[i].type === 'palletizing');
+    const s0 = firstType === 'depalletizing' ? first.s - 0.62 : 0;
+    const endS = st[lastIdx].type === 'internal_transport' ? l.placed[lastIdx].s + 0.72 : l.path.length - 0.2;
+    const s1 = palK >= 0 ? l.placed[idx[palK]].s + 0.42 : endS;
+
+    const b = new Builder(kit);
+    const half = BELT_W / 2;
+    const solid = (g: BufferGeometry, color: string) => b.add(g, color);
+    solid(sweep(l.path, s0, s1, [[-half, BELT_Y - 0.12], [half, BELT_Y - 0.12], [half, BELT_Y - 0.012], [-half, BELT_Y - 0.012]], C.belt), C.belt);
+    for (const s of [1, -1]) {
+      const a = s * half, o = s * (half + 0.05);
+      const lo = Math.min(a, o), hi = Math.max(a, o);
+      solid(sweep(l.path, s0, s1, [[lo, BELT_Y - 0.16], [hi, BELT_Y - 0.16], [hi, BELT_Y + 0.02], [lo, BELT_Y + 0.02]], C.creamDark), C.creamDark);
+    }
+    const legs = (from: number, to: number, y: number, reach: number) => {
+      const n = Math.max(1, Math.round((to - from) / 1.5));
+      for (let i = 0; i <= n; i++) {
+        const p = l.path.at(lerp(from + 0.12, to - 0.12, i / n));
+        for (const side of [1, -1]) b.box(0.055, y, 0.055, C.steelDark, { x: p.x - p.tz * side * reach, z: p.z + p.tx * side * reach }, { r: 0.012, seg: 1, mat: 'metal' });
+      }
+    };
+    legs(s0, s1, BELT_Y - 0.14, half - 0.03);
+
+    // Low roller conveyor for full pallets
+    if (palK >= 0 && endS > s1) {
+      const from = l.placed[idx[palK]].s + PALLET_X - 0.78;
+      for (const s of [1, -1]) {
+        const o = [s * 0.6, s * 0.66].sort((x, y) => x - y);
+        solid(sweep(l.path, from, endS, [[o[0], LOW_Y - 0.13], [o[1], LOW_Y - 0.13], [o[1], LOW_Y - 0.01], [o[0], LOW_Y - 0.01]], C.creamDark), C.creamDark);
+      }
+      for (let s = from + 0.08; s < endS; s += 0.17) {
+        const p = l.path.at(s);
+        const g = new CylinderGeometry(0.042, 0.042, 1.18, 10);
+        g.rotateX(Math.PI / 2);
+        b.add(g, C.steel, { x: p.x, y: LOW_Y - 0.05, z: p.z, ry: Math.atan2(-p.tz, p.tx) }, 'metal');
+      }
+      legs(from, endS, LOW_Y - 0.12, 0.62);
+    }
+    this.content.add(b.build());
+
+    const tex = kit.own(canvasTexture(64, 32, (c) => {
+      c.fillStyle = '#3b372e';
+      c.fillRect(0, 0, 64, 32);
+      c.fillStyle = '#4b4639';
+      c.fillRect(0, 0, 7, 32);
+      c.fillStyle = '#322e26';
+      c.fillRect(7, 0, 3, 32);
+    }, true));
+    this.beltTex = tex;
+    const top = new Mesh(kit.own(ribbon(l.path, s0, s1, BELT_W - 0.03, BELT_Y - 0.004, 0.3)), kit.own(new MeshStandardMaterial({ map: tex, roughness: 0.8 })));
+    top.receiveShadow = true;
+    this.content.add(top);
+  }
+
+  /** Fills free corners, never near a machine or the belt. */
+  private buildDecor(l: LineLayout) {
+    const p = this.plate(l);
+    const steps = Math.ceil(l.path.length / 0.5);
+    const route = Array.from({ length: steps + 1 }, (_, i) => l.path.at((l.path.length * i) / steps));
+    const free = (x: number, z: number, r: number) =>
+      this.entries.every((e) => x + r < e.box.min.x || x - r > e.box.max.x || z + r < e.box.min.z || z - r > e.box.max.z) &&
+      route.every((q) => Math.hypot(q.x - x, q.z - z) > r + 0.75);
+    const spots: [number, number][] = [
+      [p.x0 + 0.8, (p.z0 + p.z1) / 2], [p.x0 + 0.8, p.z1 - 1.3], [p.x1 - 0.75, p.z0 + 0.75], [p.x1 - 0.75, p.z1 - 0.8], [p.x0 + 0.75, p.z0 + 0.75], [(p.x0 + p.x1) / 2, p.z1 - 1.3],
+    ];
+    const things = [() => oliveTree(this.kit), () => palletStack(this.kit, 5), () => oliveTree(this.kit)];
+    const taken: [number, number][] = [];
+    for (const [x, z] of spots) {
+      if (!things.length) break;
+      const r = things.length === 2 ? 0.85 : 0.4;
+      if (!free(x, z, r) || taken.some(([a, b]) => Math.hypot(a - x, b - z) < 1.7)) continue;
+      const g = things.shift()!();
+      g.position.set(x, 0, z);
+      this.content.add(g);
+      taken.push([x, z]);
+    }
+  }
+
+  private placeSun(l: LineLayout) {
+    const p = this.plate(l);
+    const cx = (p.x0 + p.x1) / 2, cz = (p.z0 + p.z1) / 2;
+    const r = Math.hypot(p.x1 - p.x0, p.z1 - p.z0) / 2 + 0.6;
+    this.sun.target.position.set(cx, 0, cz);
+    this.sun.position.set(cx - r * 0.75, r * 1.55, cz + r * 0.72);
+    const c = this.sun.shadow.camera;
+    c.left = -r; c.right = r; c.top = r; c.bottom = -r;
+    c.near = r * 0.4; c.far = r * 3.4;
+    c.updateProjectionMatrix();
+  }
+
+  // ================================================================ camera
+  private basis(az: number, el: number) {
+    const a = MathUtils.degToRad(az), e = MathUtils.degToRad(el);
+    const back = new Vector3(Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e));
+    const right = new Vector3(Math.cos(a), 0, -Math.sin(a));
+    const up = new Vector3().crossVectors(back, right);
+    return { back, right, up };
+  }
+
+  /** Distance and aim that show all points inside the free part of the canvas. */
+  private fit(points: Vector3[]) {
+    const v = VIEWS[this.opts.view];
+    const { back, right, up } = this.basis(v.az, v.el);
+    const pad = { top: 0, right: 0, bottom: 0, left: 0, ...this.opts.padding };
+    const W = Math.max(1, this.w), H = Math.max(1, this.h);
+    const tanV = Math.tan(MathUtils.degToRad(v.fov / 2));
+    const tanH = tanV * (W / H);
+    const nx0 = -1 + (2 * pad.left) / W, nx1 = 1 - (2 * pad.right) / W;
+    const ny0 = -1 + (2 * pad.bottom) / H, ny1 = 1 - (2 * pad.top) / H;
+    const target = new Vector3();
+    for (const p of points) target.addScaledVector(p, 1 / points.length);
+    let dist = 20;
+    for (let k = 0; k < 14; k++) {
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const p of points) {
+        _v.copy(p).sub(target);
+        const depth = Math.max(0.5, dist - _v.dot(back));
+        const x = _v.dot(right) / (depth * tanH), y = _v.dot(up) / (depth * tanV);
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      }
+      const k1 = Math.max((x1 - x0) / (nx1 - nx0), (y1 - y0) / (ny1 - ny0));
+      target.addScaledVector(right, ((x0 + x1) / 2 - ((nx0 + nx1) / 2) * k1) * dist * tanH);
+      target.addScaledVector(up, ((y0 + y1) / 2 - ((ny0 + ny1) / 2) * k1) * dist * tanV);
+      dist *= lerp(1, k1, 0.85);
+    }
+    return { dist, target };
+  }
+
+  private refit() {
+    const f = this.fit(this.fitPoints);
+    this.dist = f.dist * 1.02;
+    this.target.copy(f.target);
+    this.dirty = true;
+  }
+
+  private aim(dt: number) {
+    const v = VIEWS[this.opts.view];
+    this.userAz = damp(this.userAz, this.wantAz, 9, dt);
+    this.userEl = damp(this.userEl, this.wantEl, 9, dt);
+    const sway = this.opts.animate ? 1 : 0;
+    this.lookX = damp(this.lookX, this.pointerX * sway, 3, dt);
+    this.lookY = damp(this.lookY, this.pointerY * sway, 3, dt);
+    const e = 1 - Math.pow(1 - this.entrance, 3);
+    this.az = v.az + this.userAz + this.lookX * 3.2 + (1 - e) * 16;
+    this.el = v.el + this.userEl - this.lookY * 1.8 + (1 - e) * 7;
+    const { back, right } = this.basis(this.az, this.el);
+    let d = this.dist * (1 + (1 - e) * 0.24);
+    const chosen = this.opts.animate && this.opts.view === 'analysis' ? this.entries.find((x) => x.now.id === this.selected) : undefined;
+    if (chosen) {
+      const model = this.activeModel(chosen);
+      _v.set(chosen.at.x + chosen.at.dir * (model.anchor ?? 0) * 0.7, 0.95, chosen.at.z);
+      if (this.focus < 0.02) this.focusAt.copy(_v);
+      this.focusAt.lerp(_v, 1 - Math.exp(-5 * dt));
+    }
+    this.focus = damp(this.focus, chosen ? 1 : 0, 4.2, dt);
+    const look = _s.copy(this.target);
+    if (this.focus > 0.001) {
+      const tanV = Math.tan(MathUtils.degToRad(v.fov / 2));
+      const near = Math.min(this.dist * 0.8, 3.5 / tanV);
+      look.lerp(this.focusAt, this.focus);
+      // Leave room for the info card on wide screens.
+      if (this.w >= 700) look.addScaledVector(right, near * tanV * this.camera.aspect * 0.24 * this.focus);
+      d = lerp(d, near, this.focus);
+    }
+    this.camera.position.copy(look).addScaledVector(back, d);
+    this.camera.near = Math.max(0.5, d * 0.35);
+    this.camera.far = d * 2.4;
+    this.camera.lookAt(look);
+    this.camera.updateProjectionMatrix();
+  }
+
+  // ================================================================ per frame
+  private retune(e: Entry) {
+    const after = e.mix > 0.5;
+    if (e.retuned === after) return;
+    e.retuned = after;
+    const k = this.flowIndex.indexOf(this.entries.indexOf(e));
+    if (k < 0) return;
+    const state = after && this.data.after ? this.data.after : this.data.today;
+    this.flow.cfg.service[k] = this.service(state, after ? e.later : e.now);
+    const jamNow = e.now.utilization >= 1, jamLater = e.later.utilization >= 1;
+    if (jamNow && !jamLater) {
+      if (after) clearLane(this.flow, k, 1);
+      else fillLane(this.flow, k, QUEUE_SHOWN);
+    }
+  }
+
+  private update(dt: number) {
+    this.clock += dt;
+    if (this.entrance < 1) this.entrance = Math.min(1, this.entrance + dt / 2.4);
+    const move = this.running && this.opts.animate;
+    const simDt = move ? dt : 0;
+    if (simDt && this.flowIndex.length) stepFlow(this.flow, simDt);
+    if (this.beltTex && simDt) this.beltTex.offset.x -= (simDt * TRAVEL) / 0.3;
+
+    this.entries.forEach((e, i) => {
+      if (e.mix !== e.goal) {
+        if (e.delay > 0) e.delay -= dt;
+        else {
+          const before = e.mix;
+          e.mix = clamp01(e.mix + (Math.sign(e.goal - e.mix) * dt) / SWAP_SECONDS);
+          this.retune(e);
+          if (e.after && before < 0.82 && e.mix >= 0.82 && e.goal === 1) this.pulse(e);
+        }
+      }
+      const k = this.flowIndex.indexOf(i);
+      const f = e.frame;
+      f.t = this.clock;
+      f.dt = simDt;
+      f.progress = k >= 0 ? progressAt(this.flow, k) : -1;
+      f.active = damp(f.active, k < 0 ? 0.6 : f.progress >= 0 && !this.flow.blocked[k] ? 1 : 0, 4, simDt);
+      f.acc = k >= 0 ? this.flow.acc[k] : 0;
+      f.batch = k >= 0 ? this.flow.cfg.batch?.[k] ?? 1 : 1;
+
+      const showToday = !e.after || e.mix < 0.4;
+      const showAfter = !!e.after && e.mix > 0.22;
+      e.today.root.visible = showToday;
+      if (showToday) {
+        const s = e.after ? 1 - ramp(e.mix, 0.02, 0.38) : 1;
+        e.today.root.scale.set(lerp(0.86, 1, s), Math.max(0.001, s), lerp(0.86, 1, s));
+        e.today.update?.(f);
+      }
+      if (e.after) {
+        e.after.root.visible = showAfter;
+        if (showAfter) {
+          const u = clamp01((e.mix - 0.22) / 0.78);
+          e.after.root.position.y = (1 - easeOutBack(u)) * 2.1;
+          e.after.root.scale.setScalar(lerp(0.72, 1, ramp(u, 0, 0.55)));
+          e.after.update?.(f);
+        }
+      }
+
+      const mix = ramp(e.mix, 0.35, 0.9);
+      const u = lerp(e.now.utilization, e.later.utilization, mix);
+      e.tone.lerp(toneOf(u), 1 - Math.exp(-6 * dt));
+      const state = e.mix > 0.5 && this.data.after ? this.data.after : this.data.today;
+      const hot = e.now.inFlow && state.bottleneckId === e.now.id && state.short ? 1 : 0;
+      e.heat = damp(e.heat, hot, 5, dt);
+      const lit = this.selected === e.now.id ? 1 : this.hovered === e.now.id ? 0.6 : 0;
+      e.hover = damp(e.hover, lit, 12, dt);
+      const beat = this.opts.animate ? 0.5 + 0.5 * Math.sin(this.clock * 3.6) : 0.7;
+      e.edge.color.copy(e.now.inFlow ? e.tone : _c.set(C.steel)).lerp(WHITE, e.heat * 0.16 * (1 - beat) + e.hover * 0.3);
+      e.floor.color.set(C.zone).lerp(TONE.bad, e.heat * (0.14 + 0.12 * beat)).lerp(_c.set('#ffffff'), e.hover * 0.4);
+    });
+
+    for (const p of this.pulses) {
+      if (p.t >= 1) { p.mesh.visible = false; continue; }
+      p.t = Math.min(1, p.t + dt / 0.85);
+      p.mesh.visible = true;
+      p.mesh.scale.setScalar(0.5 + p.t * 2.1);
+      p.mat.opacity = 0.75 * (1 - p.t);
+    }
+    this.drawUnits();
+    this.drawPeople(simDt);
+    this.drawLamps();
+    this.aim(dt);
+  }
+
+  private pulse(e: Entry) {
+    const p = this.pulses.find((x) => x.t >= 1) ?? this.pulses[0];
+    p.t = 0;
+    p.mesh.position.set(e.at.x, 0.03, e.at.z);
+  }
+
+  private activeModel(e: Entry) {
+    return e.after && e.mix > 0.5 ? e.after : e.today;
+  }
+
+  private matrix(x: number, y: number, z: number, yaw: number, scale: number) {
+    return _m.compose(_v.set(x, y, z), _q.setFromAxisAngle(_up, yaw), _s.setScalar(scale)).clone();
+  }
+
+  private drawUnits() {
+    const P = this.products;
+    P.begin();
+    const flow = this.flow;
+    const st = this.data.today.stations;
+    const paint = (form: UnitForm, x: number, y: number, z: number, yaw: number, scale: number, weight: number, stage: Stage, full: number, film: number) => {
+      const m = this.matrix(x, y, z, yaw, scale);
+      if (form === 'pallet') P.pallet(m, Math.round(weight), film);
+      else if (form === 'case') P.case(m);
+      else P.unit(m, { full, lid: stage.lid, label: stage.label });
+    };
+    for (const it of flow.items.values()) {
+      const k = it.st;
+      const stage = this.stages[k];
+      if (!stage) continue;
+      const i = this.flowIndex[k];
+      const e = this.entries[i];
+      const alive = ramp(it.age, 0, 0.28) * (1 - ramp(it.dying, 0, 1));
+      if (it.phase === 'proc') {
+        const prog = e.frame.progress;
+        const p = this.layout.path.at(it.pos);
+        Object.assign(_pose, { x: (p.x - e.at.x) * e.at.dir, y: stage.form === 'pallet' ? LOW_Y : BELT_Y, z: 0, yaw: 0, scale: 1, visible: true, form: null, full: null, film: null });
+        this.activeModel(e).item?.(e.frame, _pose);
+        if (!_pose.visible) continue;
+        const type = st[i].type;
+        const look: Stage = {
+          ...stage,
+          lid: stage.lid || ((type === 'capping' || (type === 'filling' && this.stages[k + 1]?.lid)) && prog > 0.8),
+          label: stage.label || (type === 'labelling' && prog > 0.6),
+        };
+        paint(_pose.form ?? stage.form, e.at.x + e.at.dir * _pose.x, _pose.y, e.at.z + _pose.z, _pose.yaw, _pose.scale * alive, it.weight, look, _pose.full ?? (stage.full ? 1 : 0), _pose.film ?? (stage.film ? 1 : 0));
+      } else {
+        if (k === 0 && st[i].type === 'depalletizing' && it.phase === 'lane') continue; // still on the pallet
+        const p = this.layout.path.at(it.pos);
+        const done = it.phase === 'exit';
+        const next: Stage = done ? this.leaving(k) : stage;
+        const out = done ? 1 - ramp(it.pos, flow.cfg.geometry.end - 0.7, flow.cfg.geometry.end - 0.05) : 1;
+        paint(next.form, p.x, next.form === 'pallet' ? LOW_Y : BELT_Y, p.z, Math.atan2(-p.tz, p.tx), alive * out, it.weight, next, next.full ? 1 : 0, next.film ? 1 : 0);
+      }
+    }
+    for (const e of this.entries) {
+      const model = this.activeModel(e);
+      if (!model.extras) continue;
+      const { x: ox, z: oz, dir } = e.at;
+      const squash = e.after ? (e.mix > 0.5 ? ramp(e.mix, 0.5, 0.75) : 1 - ramp(e.mix, 0.05, 0.4)) : 1;
+      const at = (x: number, y: number, z: number, yaw: number) => this.matrix(ox + dir * x, y, oz + z, yaw * dir, Math.max(0.001, squash));
+      const paperOnly = st[this.entries.indexOf(e)];
+      model.extras(e.frame, {
+        unit: (x, y, z, full = 0) => P.unit(at(x, y, z, 0), { full, lid: false, label: false }),
+        case: (x, y, z, yaw = 0) => P.case(at(x, y, z, yaw)),
+        emptyCase: (x, y, z, yaw = 0) => P.emptyCase(at(x, y, z, yaw)),
+        // The growing pallet is real stock and must not blink while the machine is swapped.
+        pallet: (x, y, z, count, film = 0, yaw = 0) => P.pallet(this.matrix(ox + dir * x, y, oz + z, yaw * dir, 1), paperOnly.type === 'palletizing' ? count : count, film),
+      });
+    }
+    P.end();
+  }
+
+  /** Look of units that have passed station k. */
+  private leaving(k: number): Stage {
+    const cur = this.stages[k];
+    const type = this.data.today.stations[this.flowIndex[k]].type;
+    return {
+      form: type === 'palletizing' ? 'pallet' : type === 'case_packing' && cur.form === 'unit' ? 'case' : cur.form,
+      full: true, lid: true, label: true,
+      film: cur.film || type === 'stretch_wrapping',
+    };
+  }
+
+  private drawPeople(simDt: number) {
+    const L = this.people;
+    L.begin();
+    for (const e of this.entries) {
+      const mix = ramp(e.mix, 0.15, 0.95);
+      const ops = lerp(e.now.operators, e.later.operators, mix);
+      const shown = Math.min(3, Math.ceil(Math.max(e.now.operators, e.later.operators) - 1e-6));
+      const a = e.today, b = e.after ?? e.today;
+      const model = this.activeModel(e);
+      for (let k = 0; k < shown; k++) {
+        const here = clamp01(ops - k);
+        if (here <= 0.001) continue;
+        const s0 = a.spots[Math.min(k, a.spots.length - 1)], s1 = b.spots[Math.min(k, b.spots.length - 1)];
+        if (!s0 && !s1) continue; // the driver sits in the vehicle
+        const from = s0 ?? s1, to = s1 ?? s0;
+        const extra = (sp: typeof from, n: number) => Math.max(0, k - (n - 1)) * 0.5 * (sp.x < 0 ? -1 : 1);
+        Object.assign(_work, { reach: 0.1, lean: 0, dx: 0, dz: 0, dyaw: 0, bob: 0 });
+        const walking = e.mix > 0.05 && e.mix < 0.95 && e.after;
+        if (!walking) model.work?.(e.frame, k, _work);
+        const x = lerp(from.x + extra(from, a.spots.length), to.x + extra(to, b.spots.length), mix) + _work.dx;
+        const z = lerp(from.z, to.z, mix) + _work.dz;
+        const step = walking ? Math.abs(Math.sin(this.clock * 9 + k)) * 0.05 : 0;
+        const yaw = lerp(from.yaw, to.yaw, mix) + _work.dyaw;
+        const breathe = simDt || this.opts.animate ? Math.sin(this.clock * 1.6 + e.at.x + k * 2) * 0.006 : 0;
+        L.add({
+          x: e.at.x + e.at.dir * x, z: e.at.z + z, yaw: e.at.dir === 1 ? yaw : -yaw,
+          reach: _work.reach, lean: _work.lean, bob: _work.bob + step + breathe,
+          partTime: here < 0.98, scale: 1, manual: e.mix < 0.5 ? e.now.level === 'manual' : e.now.level === 'manual' && !e.later.tech,
+        });
+      }
+    }
+    L.end();
+  }
+
+  private drawLamps() {
+    let n = 0;
+    for (const e of this.entries) {
+      const model = this.activeModel(e);
+      if (!model.lamp || !e.now.inFlow) continue;
+      const [x, y, z] = model.lamp;
+      const lift = e.after && e.mix > 0.5 ? e.after.root.position.y : 0;
+      this.lamps.setMatrixAt(n, this.matrix(e.at.x + e.at.dir * x, y + lift, e.at.z + z, 0, 1));
+      const beat = e.heat > 0.4 && this.opts.animate ? 0.65 + 0.45 * Math.sin(this.clock * 7) : 1;
+      this.lamps.setColorAt(n, _c.copy(e.tone).multiplyScalar(beat));
+      n++;
+    }
+    this.lamps.count = n;
+    this.lamps.instanceMatrix.needsUpdate = true;
+    if (this.lamps.instanceColor) this.lamps.instanceColor.needsUpdate = true;
+  }
+
+  private draw() {
+    this.camera.updateMatrixWorld();
+    this.renderer.render(this.scene, this.camera);
+    for (const e of this.entries) {
+      const el = this.labels.get(e.now.id);
+      if (!el) continue;
+      const model = this.activeModel(e);
+      _v.set(e.at.x + e.at.dir * (model.anchor ?? 0), model.top + 0.28, e.at.z).project(this.camera);
+      const x = ((_v.x + 1) / 2) * this.w, y = ((1 - _v.y) / 2) * this.h;
+      el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -100%)`;
+      el.style.zIndex = String(Math.round((1 - _v.z) * 1e5) % 1000);
+    }
+    const made = Math.floor(this.flow.produced);
+    if (made !== this.lastProduced) { this.lastProduced = made; this.opts.onProduced?.(made); }
+    if (!this.started) {
+      this.started = true;
+      this.opts.onReady?.();
+    }
+  }
+
+  // ================================================================ loop and input
+  private wake() {
+    this.dirty = true;
+    if (!this.raf && !this.disposed && this.onScreen && !document.hidden) {
+      this.last = performance.now();
+      this.raf = requestAnimationFrame(this.tick);
+    }
+  }
+
+  private busy() {
+    if (this.running && this.opts.animate) return true;
+    if (this.entrance < 1 || this.pulses.some((p) => p.t < 1)) return true;
+    if (this.entries.some((e) => e.mix !== e.goal)) return true;
+    if (Math.abs(this.focus - (this.selected && this.opts.animate && this.opts.view === 'analysis' ? 1 : 0)) > 0.002) return true;
+    return Math.abs(this.userAz - this.wantAz) > 0.02 || Math.abs(this.userEl - this.wantEl) > 0.02 || Math.abs(this.lookX - this.pointerX) > 0.01;
+  }
+
+  private settle = 0;
+  private tick = (now: number) => {
+    this.raf = 0;
+    if (this.disposed) return;
+    const real = (now - this.last) / 1000;
+    this.last = now;
+    const dt = Math.min(0.05, Math.max(0, real));
+    this.update(dt);
+    this.draw();
+    if (this.started) this.judge(real);
+    if (this.busy() || this.dirty) this.settle = 0.5;
+    else this.settle -= dt; // a few more frames so colours finish fading
+    this.dirty = false;
+    if (this.settle > 0 && this.onScreen && !document.hidden) this.raf = requestAnimationFrame(this.tick);
+  };
+
+  /** Lowers the detail on slow devices, and gives up in favour of the flat version if that is not enough. */
+  private judge(real: number) {
+    const w = this.watch;
+    if (real > 0.5) return; // tab was in the background
+    if (w.skip > 0) { w.skip -= real; return; } // shaders are still being prepared
+    w.n++;
+    w.sum += real;
+    if (w.sum < 2) return;
+    const avg = w.sum / w.n;
+    w.n = 0;
+    w.sum = 0;
+    // Browsers may hold the rate at 30 per second to save power, so only react clearly below that.
+    if (avg > 1 / 24 && this.quality > 0) {
+      this.quality--;
+      this.applyQuality();
+      w.skip = 1;
+    } else if (avg > 1 / 13 && this.quality === 0) {
+      this.opts.onFail?.('slow');
+    }
+  }
+
+  private applyQuality() {
+    const q = this.quality;
+    this.renderer.setPixelRatio(this.sharpness());
+    const size = q === 2 ? 2048 : 1024;
+    this.sun.castShadow = q > 0;
+    if (this.sun.shadow.mapSize.x !== size) {
+      this.sun.shadow.mapSize.set(size, size);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+    this.renderer.setSize(Math.max(1, this.w), Math.max(1, this.h), false);
+    this.dirty = true;
+  }
+
+  /** Pixel ratio within a pixel budget: small pictures on phones stay crisp, large ones on weak laptops stay fast. */
+  private sharpness() {
+    const budget = [0.7e6, 1.5e6, 2.6e6][this.quality];
+    return Math.max(0.75, Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(budget / (this.w * this.h))));
+  }
+
+  private measure() {
+    const r = this.host.getBoundingClientRect();
+    this.w = Math.max(1, Math.round(r.width));
+    this.h = Math.max(1, Math.round(r.height));
+    this.camera.aspect = this.w / this.h;
+  }
+
+  private resize() {
+    const w = this.w, h = this.h;
+    this.measure();
+    if (w === this.w && h === this.h) return;
+    this.renderer.setPixelRatio(this.sharpness());
+    this.renderer.setSize(this.w, this.h, false);
+    const best = this.pickLayout();
+    if (best.rows !== this.layout.rows) this.build();
+    else this.refit();
+    // Redraw at once: resizing clears the canvas.
+    this.aim(0);
+    this.draw();
+    this.wake();
+  }
+
+  private listen() {
+    const on = <K extends keyof HTMLElementEventMap>(type: K, f: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => {
+      this.canvas.addEventListener(type, f as EventListener, o);
+      this.cleanups.push(() => this.canvas.removeEventListener(type, f as EventListener, o));
+    };
+    const lost = (e: Event) => { e.preventDefault(); cancelAnimationFrame(this.raf); this.raf = 0; this.opts.onFail?.('lost'); };
+    this.canvas.addEventListener('webglcontextlost', lost);
+    this.cleanups.push(() => this.canvas.removeEventListener('webglcontextlost', lost));
+
+    const ro = new ResizeObserver(() => this.resize());
+    ro.observe(this.host);
+    this.cleanups.push(() => ro.disconnect());
+    const io = new IntersectionObserver(([e]) => { this.onScreen = e.isIntersecting; if (this.onScreen) this.wake(); }, { rootMargin: '80px' });
+    io.observe(this.host);
+    this.cleanups.push(() => io.disconnect());
+    const vis = () => { if (!document.hidden) this.wake(); };
+    document.addEventListener('visibilitychange', vis);
+    this.cleanups.push(() => document.removeEventListener('visibilitychange', vis));
+
+    // Drag turns the model; vertical swipes still scroll the page.
+    let down: { x: number; y: number; az: number; el: number; id: number } | null = null;
+    let moved = false;
+    on('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      down = { x: e.clientX, y: e.clientY, az: this.wantAz, el: this.wantEl, id: e.pointerId };
+      moved = false;
+    });
+    on('pointermove', (e) => {
+      const r = this.canvas.getBoundingClientRect();
+      if (e.pointerType === 'mouse') {
+        this.pointerX = ((e.clientX - r.left) / r.width) * 2 - 1;
+        this.pointerY = ((e.clientY - r.top) / r.height) * 2 - 1;
+      }
+      if (down && e.pointerId === down.id) {
+        const dx = e.clientX - down.x, dy = e.clientY - down.y;
+        if (!moved && Math.hypot(dx, dy) > 6) {
+          moved = true;
+          this.canvas.setPointerCapture(e.pointerId);
+          this.canvas.style.cursor = 'grabbing';
+        }
+        if (moved) {
+          this.wantAz = MathUtils.clamp(down.az - (dx / r.width) * 95, -62, 46);
+          if (e.pointerType === 'mouse') this.wantEl = MathUtils.clamp(down.el + (dy / r.height) * 45, -13, 24);
+        }
+      } else if (e.pointerType === 'mouse' && this.opts.onSelect) {
+        const id = this.pick(e.clientX - r.left, e.clientY - r.top);
+        if (id !== this.hovered) { this.hovered = id; this.canvas.style.cursor = id ? 'pointer' : 'grab'; }
+      }
+      this.wake();
+    });
+    const up = (e: PointerEvent) => {
+      if (!down || e.pointerId !== down.id) return;
+      down = null;
+      this.canvas.style.cursor = 'grab';
+      if (!moved && e.type === 'pointerup' && this.opts.onSelect) {
+        const r = this.canvas.getBoundingClientRect();
+        this.opts.onSelect(this.pick(e.clientX - r.left, e.clientY - r.top));
+      }
+    };
+    on('pointerup', up);
+    on('pointercancel', up);
+    on('pointerleave', () => { this.pointerX = this.pointerY = 0; this.hovered = null; this.wake(); });
+    this.canvas.style.cursor = 'grab';
+  }
+
+  private ray = new Raycaster();
+  private pick(x: number, y: number): string | null {
+    this.ray.setFromCamera(new Vector2((x / this.w) * 2 - 1, 1 - (y / this.h) * 2), this.camera);
+    let best: string | null = null;
+    let near = Infinity;
+    for (const e of this.entries) {
+      const hit = this.ray.ray.intersectBox(e.box, _v);
+      if (!hit) continue;
+      const d = hit.distanceToSquared(this.camera.position);
+      if (d < near) { near = d; best = e.now.id; }
+    }
+    return best;
+  }
+}
+
+/** Entry point of the separately loaded 3D bundle. */
+export function createLineScene(host: HTMLElement, opts: SceneOptions): SceneHandle {
+  return new LineScene(host, opts);
+}
+export const CASE_SIZE = CASE;

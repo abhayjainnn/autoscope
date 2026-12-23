@@ -7,7 +7,9 @@ import { analyzeLine, simulateAfter } from '../engine';
 import type { Line, LineAnalysis } from '../types';
 import { PageHeader, Card, Stat, Badge, Button, Empty } from '../components/ui';
 import { STATION_TYPE_LABEL, eur, num, pct } from '../lib/format';
-import { LineAnimation } from '../components/line/LineAnimation';
+import { LineTwin } from '../components/line/LineTwin';
+import { backlogPerShift } from '../components/line/sceneData';
+import { prefersReducedMotion } from '../lib/threeSupport';
 import { TemplatePicker } from '../components/line/TemplatePicker';
 
 type Mode = 'before' | 'after';
@@ -31,7 +33,7 @@ export default function Analysis() {
   const la = bundle.line;
 
   const [mode, setMode] = useState<Mode>('before');
-  const [running, setRunning] = useState(true);
+  const [running, setRunning] = useState(() => !prefersReducedMotion());
 
   const after = useMemo<{ line: Line; analysis: LineAnalysis } | null>(() => {
     try {
@@ -97,7 +99,6 @@ export default function Analysis() {
   waste.sort((x, y) => kindOrder[x.kind] - kindOrder[y.kind] || (y.cost ?? 0) - (x.cost ?? 0));
   const totalScrap = la.stations.reduce((t, a) => t + a.scrapCostPerYear, 0);
 
-  const view = mode === 'after' && after ? after : { line, analysis: la };
   const deltas = after
     ? {
         rate: la.lineRatePerMin > 0 ? (after.analysis.lineRatePerMin - la.lineRatePerMin) / la.lineRatePerMin : 0,
@@ -107,6 +108,14 @@ export default function Analysis() {
       }
     : null;
   const afterBottleneck = after?.analysis.bottleneckId ? after.line.stations.find((s) => s.id === after.analysis.bottleneckId) : undefined;
+  const afterName = afterBottleneck?.name ?? 'One station';
+  const backlog = backlogPerShift(line, la, profile.hoursPerShift);
+  const story =
+    mode === 'after' && after
+      ? `Same demand, with ${bundle.portfolio.selected.length} projects from your plan installed. ${after.analysis.taktGapPct > 0 ? `${afterName} still limits the line.` : `The line can now run ${num(after.analysis.lineRatePerMin, 1)} ${line.unitName} a minute; ${num(line.targetRatePerMin)} are needed.`}`
+      : short && bottleneck
+        ? `${bottleneck.name} manages ${num(la.lineRatePerMin, 1)} of the ${num(line.targetRatePerMin)} ${line.unitName} needed each minute, so the line falls about ${num(backlog)} ${line.unitName} behind every shift. The queue is shown as it looks once it has built up.`
+        : `Every station keeps up with demand.${bottleneck ? ` ${bottleneck.name} is the tightest.` : ''}`;
 
   return (
     <div>
@@ -140,11 +149,10 @@ export default function Analysis() {
       {/* Animated line */}
       <Card
         className="mt-4"
-        title={<span className="flex items-center gap-2"><Sparkles size={15} className="text-brand-600" /> Live line simulation</span>}
-        subtitle={mode === 'before' ? 'Units arrive at takt. Stations coloured by utilization — watch the queue pile up in front of the bottleneck.' : 'Same demand, after the recommended automation portfolio is installed.'}
+        title={<span className="flex items-center gap-2"><Sparkles size={15} className="text-brand-600" /> Your line, live</span>}
         actions={
-          <div className="flex items-center gap-2">
-            <button onClick={() => setRunning((r) => !r)} className="rounded-lg p-2 text-ink-500 ring-1 ring-ink-200 hover:bg-ink-50" aria-label={running ? 'Pause' : 'Play'}>
+          <div className="flex shrink-0 items-center gap-2">
+            <button onClick={() => setRunning((r) => !r)} className="shrink-0 rounded-lg p-2 text-ink-500 ring-1 ring-ink-200 hover:bg-ink-50" aria-label={running ? 'Pause' : 'Play'}>
               {running ? <Pause size={14} /> : <Play size={14} />}
             </button>
             <div className="inline-flex rounded-xl bg-ink-100 p-1 text-xs font-semibold">
@@ -153,27 +161,27 @@ export default function Analysis() {
                   key={m}
                   disabled={m === 'after' && !after}
                   onClick={() => setMode(m)}
-                  className={`rounded-lg px-3 py-1.5 capitalize transition disabled:opacity-40 ${mode === m ? (m === 'after' ? 'bg-emerald-600 text-white shadow' : 'bg-white text-ink-900 shadow') : 'text-ink-500 hover:text-ink-800'}`}
+                  className={`whitespace-nowrap rounded-lg px-3 py-1.5 transition disabled:opacity-40 ${mode === m ? (m === 'after' ? 'bg-emerald-600 text-white shadow' : 'bg-white text-ink-900 shadow') : 'text-ink-500 hover:text-ink-800'}`}
                 >
-                  {m === 'before' ? 'Today' : 'After automation'}
+                  {m === 'before' ? 'Today' : <>After<span className="hidden sm:inline"> automation</span></>}
                 </button>
               ))}
             </div>
           </div>
         }
       >
-        <div className="rounded-xl bg-gradient-to-b from-ink-50 to-white p-2 ring-1 ring-ink-100">
-          <LineAnimation key={mode} line={view.line} analysis={view.analysis} running={running} />
-        </div>
+        <p className="-mt-2 mb-3 max-w-4xl text-[13px] leading-relaxed text-ink-600">{story}</p>
+        <LineTwin line={line} bundle={bundle} after={after} sector={profile.subSector} catalog={catalog} mode={mode === 'after' && after ? 'after' : 'today'} running={running} />
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-ink-500">
           <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded bg-emerald-500" /> &lt; 85% utilized</span>
           <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded bg-amber-500" /> 85–100%</span>
           <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded bg-rose-500" /> ≥ 100% — cannot keep up with takt</span>
-          <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-amber-600" /> manual operator</span>
+          <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-amber-600" /> manual work</span>
+          <span className="flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full border border-dashed border-ink-400 bg-white" /> pale figure: needed for part of the shift</span>
         </div>
         {deltas ? (
           <div className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-5">
-            <Delta label="Line rate" value={`${deltas.rate >= 0 ? '+' : ''}${pct(deltas.rate)}`} good={deltas.rate > 0.001} />
+            <Delta label="Line capacity" value={`${deltas.rate >= 0 ? '+' : ''}${pct(deltas.rate)}`} good={deltas.rate > 0.001} />
             <Delta label="Operators / shift" value={`${deltas.ops > 0 ? '−' : '+'}${num(Math.abs(deltas.ops), 1)}`} good={deltas.ops > 0} />
             <Delta label="OEE" value={`${deltas.oee >= 0 ? '+' : ''}${num(deltas.oee, 1)} pts`} good={deltas.oee > 0.05} />
             <Delta label="Labour saved / yr" value={eur(deltas.labour)} good={deltas.labour > 0} />

@@ -7,18 +7,13 @@ import {
 import { useApp } from '../store';
 import Logo from '../components/Logo';
 import IntroSplash, { introWillPlay } from '../components/IntroSplash';
+import HeroLine from '../components/HeroLine';
 import { Reveal, useInView } from '../hooks/useReveal';
 
 const LANDING_CSS = `
-@keyframes as-belt { from { transform: translateX(0); } to { transform: translateX(-60px); } }
-@keyframes as-item { from { transform: translateX(-60px); } to { transform: translateX(520px); } }
 @keyframes as-pulse { 0%,100% { opacity: .35; } 50% { opacity: .9; } }
-@keyframes as-scan { 0%,100% { transform: translateY(0); } 50% { transform: translateY(46px); } }
-.as-belt { animation: as-belt 1.6s linear infinite; }
-.as-item { animation: as-item 9s linear infinite; }
 .as-pulse { animation: as-pulse 1.8s ease-in-out infinite; }
-.as-scan { animation: as-scan 2.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .as-belt, .as-item, .as-pulse, .as-scan, .animate-float { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .as-pulse { animation: none !important; } }
 `;
 
 function CountUp({ to, decimals = 0, prefix = '', suffix = '', duration = 1400 }: { to: number; decimals?: number; prefix?: string; suffix?: string; duration?: number }) {
@@ -38,79 +33,6 @@ function CountUp({ to, decimals = 0, prefix = '', suffix = '', duration = 1400 }
     return () => cancelAnimationFrame(raf);
   }, [visible, to, duration]);
   return <span ref={ref} className="tabular-nums">{prefix}{v.toFixed(decimals)}{suffix}</span>;
-}
-
-function HeroVisual() {
-  const stations = [
-    { x: 40, label: 'Depal' },
-    { x: 150, label: 'Filler' },
-    { x: 260, label: 'Labeller', bottleneck: true },
-    { x: 370, label: 'Case packer' },
-  ];
-  return (
-    <div className="relative mx-auto w-full max-w-xl">
-      <div className="absolute -inset-6 rounded-[2.5rem] bg-gradient-to-br from-brand-100 via-sand-100 to-transparent blur-2xl" />
-      <div className="relative overflow-hidden rounded-3xl border border-ink-200/70 bg-white/80 p-4 shadow-2xl shadow-brand-900/10 backdrop-blur sm:p-6">
-        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-ink-400">
-          <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-brand-500 as-pulse" /> Line 1 · PET 1.0 L</span>
-          <span>Live analysis</span>
-        </div>
-        <svg viewBox="0 0 480 220" className="mt-3 w-full" role="img" aria-label="Animated packaging line with the labeller highlighted as bottleneck">
-          <defs>
-            <clipPath id="as-belt-clip"><rect x="0" y="150" width="480" height="18" rx="9" /></clipPath>
-            <clipPath id="as-line-clip"><rect x="0" y="0" width="480" height="220" /></clipPath>
-          </defs>
-          {/* stations */}
-          {stations.map((s) => (
-            <g key={s.label}>
-              {s.bottleneck && <rect x={s.x - 10} y={30} width={90} height={136} rx={14} fill="#c3974b" opacity="0.18" className="as-pulse" />}
-              <rect x={s.x} y={58} width={70} height={84} rx={10} fill={s.bottleneck ? '#fdfaf3' : '#faf7f0'} stroke={s.bottleneck ? '#c3974b' : '#cdc4ae'} strokeWidth={s.bottleneck ? 2.5 : 1.5} />
-              <rect x={s.x + 12} y={70} width={46} height={8} rx={4} fill={s.bottleneck ? '#e2c992' : '#e3dccb'} />
-              <rect x={s.x + 12} y={84} width={30} height={6} rx={3} fill="#e3dccb" />
-              <text x={s.x + 35} y={50} textAnchor="middle" fontSize="11" fontWeight="600" fill={s.bottleneck ? '#845e2e' : '#7d7563'}>{s.label}</text>
-            </g>
-          ))}
-          {/* scan line over bottleneck */}
-          <g className="as-scan"><rect x={256} y={62} width={78} height={2} rx={1} fill="#7d8b3f" opacity="0.8" /></g>
-          {/* belt */}
-          <rect x="0" y="150" width="480" height="18" rx="9" fill="#474237" />
-          <g clipPath="url(#as-belt-clip)">
-            <g className="as-belt">
-              {Array.from({ length: 12 }).map((_, i) => <rect key={i} x={i * 60} y={157} width={30} height={4} rx={2} fill="#7d7563" />)}
-            </g>
-          </g>
-          {/* moving bottles */}
-          <g clipPath="url(#as-line-clip)">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <g key={i} className="as-item" style={{ animationDelay: `${-i * 1.5}s` }}>
-                <path d="M6 112h6v6c0 1 1 2 2 3 2 2 3 3 3 6v23H1v-23c0-3 1-4 3-6 1-1 2-2 2-3z" fill="#9aa75a" stroke="#4d5727" strokeWidth="1" opacity="0.9" />
-                <rect x="1" y="132" width="16" height="7" fill="#f7efdc" />
-              </g>
-            ))}
-          </g>
-          <text x="295" y="200" textAnchor="middle" fontSize="11" fontWeight="700" fill="#a67a38">Bottleneck</text>
-        </svg>
-        <div className="mt-2 grid grid-cols-3 gap-2 text-center text-[11px] text-ink-500">
-          <div className="rounded-xl bg-ink-50 py-2"><div className="font-display text-base font-semibold text-ink-900">840</div>cases / h target</div>
-          <div className="rounded-xl bg-ink-50 py-2"><div className="font-display text-base font-semibold text-ink-900">5</div>manual stations</div>
-          <div className="rounded-xl bg-ink-50 py-2"><div className="font-display text-base font-semibold text-ink-900">2</div>shifts</div>
-        </div>
-      </div>
-      {/* floating KPI cards */}
-      <div className="animate-float absolute -left-2 -top-5 rounded-2xl border border-ink-100 bg-white px-4 py-3 shadow-xl shadow-brand-900/10 sm:-left-8">
-        <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">Payback</div>
-        <div className="font-display text-xl font-semibold text-brand-700">1.1 yrs</div>
-      </div>
-      <div className="animate-float absolute -right-2 top-1/3 rounded-2xl border border-ink-100 bg-white px-4 py-3 shadow-xl shadow-brand-900/10 sm:-right-8" style={{ animationDelay: '-2s' }}>
-        <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">OEE</div>
-        <div className="font-display text-xl font-semibold text-ink-900">70%</div>
-      </div>
-      <div className="animate-float absolute -bottom-5 left-8 rounded-2xl bg-brand-900 px-4 py-3 text-white shadow-xl shadow-brand-900/30" style={{ animationDelay: '-4s' }}>
-        <div className="text-[10px] font-semibold uppercase tracking-wider text-brand-200">Jobs relieved</div>
-        <div className="font-display text-xl font-semibold">4.7 FTE</div>
-      </div>
-    </div>
-  );
 }
 
 function SectionHead({ eyebrow, title, sub, center = true }: { eyebrow: string; title: string; sub?: string; center?: boolean }) {
@@ -138,14 +60,14 @@ export default function Landing() {
   const demo = () => { loadDemo(); nav('/app'); };
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-ink-50 text-ink-900">
+    <div className="min-h-screen overflow-x-clip bg-ink-50 text-ink-900">
       <style>{LANDING_CSS}</style>
       <IntroSplash targetRef={headerLogo} onDone={() => setIntroDone(true)} />
 
       {/* Header */}
       <header className={`sticky top-0 z-40 transition-all duration-300 ${scrolled ? 'border-b border-ink-200/70 bg-ink-50/80 shadow-sm backdrop-blur-lg' : 'border-b border-transparent'}`}>
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 md:px-8 md:py-4">
-          <a href="#top" aria-label="AutoScope home"><span ref={headerLogo} className="inline-flex" style={{ opacity: introDone ? 1 : 0 }}><span className="block sm:hidden"><Logo size={52} tagline={false} /></span><span className="hidden sm:block"><Logo size={64} tagline={false} /></span></span></a>
+          <a href="#top" aria-label="AutoScope home" className="flex"><span ref={headerLogo} className="inline-flex" style={{ opacity: introDone ? 1 : 0 }}><span className="flex sm:hidden"><Logo size={52} tagline={false} /></span><span className="hidden sm:flex"><Logo size={64} tagline={false} /></span></span></a>
           <nav className="hidden items-center gap-8 text-sm font-medium text-ink-600 md:flex">
             <a href="#how" className="transition hover:text-brand-700">How it works</a>
             <a href="#features" className="transition hover:text-brand-700">Features</a>
@@ -158,16 +80,20 @@ export default function Landing() {
       </header>
 
       {/* Hero */}
-      <section id="top" className="relative -mt-[76px] pt-[76px]">
+      <section id="top" className="relative -mt-[77px] pt-[77px] sm:-mt-[89px] sm:pt-[89px] md:-mt-[97px] md:pt-[97px]">
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(60rem_30rem_at_80%_0%,var(--color-brand-100),transparent_70%),radial-gradient(40rem_30rem_at_0%_30%,var(--color-sand-100),transparent_70%)]" />
-        <div className="relative mx-auto grid max-w-7xl items-center gap-14 px-4 pb-20 pt-10 md:px-8 md:pt-16 lg:grid-cols-[1.1fr_1fr] lg:pb-28">
-          <div>
+        {/* Phones: headline, model, text, figures. Wide screens: text on the left, model up to the right window edge. */}
+        <div className="relative mx-auto flex max-w-7xl flex-col px-4 pb-14 pt-8 md:px-8 md:pt-16 lg:static lg:block lg:pb-28">
+          <div className="relative z-10 order-1 lg:w-[45%]">
             <div className="animate-fade-up inline-flex items-center gap-2 rounded-full border border-brand-200 bg-white/80 px-3 py-1.5 text-xs font-semibold text-brand-700 shadow-sm">
               <ShieldCheck size={14} /> Vendor-neutral · Built for food & beverage packaging
             </div>
             <h1 className="animate-fade-up mt-6 text-[2.6rem] font-semibold leading-[1.04] text-ink-900 sm:text-5xl lg:text-[4.1rem]" style={{ animationDelay: '80ms' }}>
               Know what to automate <em className="font-medium italic text-brand-600">before</em> you spend half a million on it.
             </h1>
+          </div>
+          <HeroLine start={introDone} />
+          <div className="relative z-10 order-3 lg:w-[45%]">
             <p className="animate-fade-up mt-6 max-w-xl text-lg leading-relaxed text-ink-600" style={{ animationDelay: '160ms' }}>
               AutoScope is the automation expert most Mittelstand food producers don't have. Show us your packaging line and get an unbiased answer:
               <span className="font-semibold text-ink-800"> what</span> is worth automating, <span className="font-semibold text-ink-800">how</span>, and whether it <span className="font-semibold text-ink-800">pays off</span>.
@@ -192,9 +118,6 @@ export default function Landing() {
               </button>
             </div>
             <div className="animate-fade-up mt-5 text-xs text-ink-400" style={{ animationDelay: '320ms' }}>Demo: Brunnenhof Getränke GmbH, a fictional 85-person mineral water bottler.</div>
-          </div>
-          <div className="animate-fade-up px-4 sm:px-8 lg:px-0" style={{ animationDelay: '200ms' }}>
-            <HeroVisual />
           </div>
         </div>
       </section>
@@ -319,7 +242,7 @@ export default function Landing() {
             <div>
               <div className="text-xs font-semibold uppercase tracking-[0.2em] text-brand-300">Demo result</div>
               <h2 className="mt-3 max-w-2xl text-3xl font-semibold leading-tight md:text-4xl">Brunnenhof Getränke GmbH</h2>
-              <p className="mt-2 text-ink-300">A fictional 85-person mineral water bottler, two shifts, one PET line.</p>
+              <p className="mt-2 text-ink-300">A fictional 85-person mineral water bottler, two shifts, one returnable-glass line.</p>
             </div>
             <button onClick={demo} className="inline-flex items-center gap-2 self-start rounded-2xl bg-sand-200 px-5 py-3 text-sm font-semibold text-ink-900 transition hover:bg-sand-100 md:self-auto">
               Explore the demo <ArrowRight size={16} />
